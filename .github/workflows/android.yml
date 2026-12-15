@@ -29,8 +29,12 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-      - uses: android-actions/setup-android@v3
-      - run: sdkmanager 'platforms;android-37' 'build-tools;36.0.0'
+      - name: Android SDK packages (preinstalled SDK on the runner)
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          ls "$ANDROID_HOME/platforms" "$ANDROID_HOME/build-tools"
+          "$SDKM" --install 'platforms;android-37' 'build-tools;36.0.0' || echo "sdk install failed; AGP will report what is missing"
+          echo "sdk.dir=$ANDROID_HOME" > android/local.properties
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.3.1'
