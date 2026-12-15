@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { roundThrow } from './native-vectors.mjs';
 import { defaults, homography, project, validQuad, inches, components, createDetector, createTracker, createFrameAnalyzer, scoreDistance, hue,
   calibrateCamera, estimateSpeed } from '../vision.js';
 
@@ -86,17 +87,11 @@ test('fewer than two frames strictly before impact need more fps even with a lon
 });
 
 test('frame analyzer attaches the fitted speed and timestamped 3D track to the detected hit', () => {
-  const w = 200, h = 100;
-  const camera = {focalPx:200,imageWidth:w,imageHeight:h,wallPlane:{normal:{x:0,y:0,z:1},offset:140}};
-  const analyze = createFrameAnalyzer(w,h,{settings:defaults,corners:square,camera});
-  analyze(new Uint8ClampedArray(w*h*4),0);
+  const {w,h,config,frames} = roundThrow();
+  const analyze = createFrameAnalyzer(w,h,config);
   let hit;
-  for (const [i,cx] of [50,60,70,80,75,70].entries()) {
-    const frame = new Uint8ClampedArray(w*h*4);
-    for (let y = 45; y <= 55; y++) for (let x = cx-5; x <= cx+5; x++) {
-      if ((x-cx)**2+(y-50)**2 <= 25) frame.fill(255,4*(y*w+x),4*(y*w+x+1));
-    }
-    const result = analyze(frame,30*(i+1));
+  for (const {rgba,time} of frames) {
+    const result = analyze(rgba,time);
     if (result.hit) hit = result;
   }
   assert.equal(hit.hit.time,120);

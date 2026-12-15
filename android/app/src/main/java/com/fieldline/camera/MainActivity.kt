@@ -1,0 +1,277 @@
+package com.fieldline.camera
+
+import android.Manifest
+import android.app.Activity
+import android.content.ContentValues
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.net.Uri
+import android.os.*
+import android.provider.MediaStore
+import android.util.Base64
+import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import android.webkit.*
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.OutputStream
+import kotlin.math.*
+
+class MainActivity : Activity() {
+    private val origin = "https://fieldline.invalid"
+    private lateinit var web: WebView
+    private val thread = HandlerThread("Camera2 analysis")
+    private lateinit var capture: Handler
+    private lateinit var camera: CameraSource
+    private lateinit var store: FrameStore
+    private var analyzer: Analyzer? = null
+    private var config: JSONObject? = null
+    private var generation = -1
+    private var change: Double? = null
+    private var pending = JSONArray()
+    private var lastBatch = 0.0
+    private var previewAt = 0.0
+    @Volatile private var preview: ByteArray? = null
+    private var lightMatrix: DoubleArray? = null
+    private var sampleRgb: DoubleArray? = null
+    private var clockOffset = 0.0
+    private var activeToken = -1
+    private var permissionStart: Runnable? = null
+    private var openToken = -1
+    private var foreground = false
+    private var reconnect = false
+    @Volatile private var displayDegrees = 0
+    private var zipUri: Uri? = null
+    private var zipStream: OutputStream? = null
+
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        thread.start(); capture = Handler(thread.looper)
+        val clipDir = File(cacheDir,"review").apply { mkdirs() }
+        // Session-only exports. Remove stale archives after process death.
+        clipDir.listFiles()?.filter { it.extension == "raw" }?.forEach { it.delete() }
+        store = FrameStore(File.createTempFile("throws-", ".raw",clipDir)) { emit("notice",it) }
+        displayDegrees = windowManager.defaultDisplay.rotation*90
+        camera = CameraSource(this,capture,{ displayDegrees },{ data ->
+            resetTracking()
+            emit("ready",data.put("token",activeToken))
+        },::onFrame,{ data,pixels,w,h ->
+            lighting(data,pixels,w,h)
+            emit("stats",data.put("token",activeToken))
+        },{ reason -> resetTracking(); emit("error",obj("token" to activeToken,"message" to reason)) })
+        web = WebView(this)
+        web.settings.apply {
+            javaScriptEnabled = true; domStorageEnabled = true
+            allowFileAccess = false; allowContentAccess = false
+        }
+        web.addJavascriptInterface(Bridge(),"FieldlineCamera")
+        web.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse {
+                val uri = request.url
+                fun response(type: String, data: ByteArray?, code: Int = if (data == null) 404 else 200) =
+                    WebResourceResponse(type,null,code,if (code == 200) "OK" else "Unavailable",
+                        mapOf("Cache-Control" to "no-store","Content-Security-Policy" to
+                            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'none'; base-uri 'none'"),
+                        ByteArrayInputStream(data ?: ByteArray(0)))
+                if (uri.scheme != "https" || uri.authority != "fieldline.invalid") return response("text/plain",null)
+                return try {
+                    when (val path = uri.path) {
+                        "/index.html","/app.js","/vision.js","/style.css" -> response(when(path) {
+                            "/index.html" -> "text/html"; "/style.css" -> "text/css"; else -> "text/javascript"
+                        },assets.open(path.drop(1)).use { it.readBytes() })
+                        "/preview" -> response("application/octet-stream",preview)
+                        "/frame","/candidates" -> {
+                            val meta = path == "/candidates"
+                            val id = uri.getQueryParameter("id")?.toLongOrNull()
+                            response(if (meta) "application/json" else "image/jpeg",id?.let { store.read(it,meta) })
+                        }
+                        else -> response("text/plain",null)
+                    }
+                } catch (e: Exception) { response("text/plain",null,500) }
+            }
+        }
+        web.setOnApplyWindowInsetsListener { v,insets ->
+            v.setPadding(insets.systemWindowInsetLeft,insets.systemWindowInsetTop,insets.systemWindowInsetRight,insets.systemWindowInsetBottom)
+            insets
+        }
+        setContentView(web)
+        web.loadUrl("$origin/index.html")
+    }
+    private fun emit(name: String, value: Any) {
+        val json = if (value is String) JSONObject.quote(value) else value.toString()
+        runOnUiThread {
+            if (!isDestroyed) web.evaluateJavascript("window.fieldlineEvent?.("+JSONObject.quote(name)+","+json+")",null)
+        }
+    }
+    private fun flush() {
+        if (pending.length() > 0) {
+            emit("frames",obj("generation" to generation,"items" to pending))
+            pending = JSONArray()
+        }
+    }
+    private fun resetTracking() {
+        flush(); analyzer = null; config = null; generation = -1; change = null; store.reset()
+    }
+    private fun onFrame(ms: Double,w: Int,h: Int,rgba: ByteArray) {
+        val time = ms+clockOffset
+        if (config?.optBoolean("projector") != true && ms-previewAt >= 50) {
+            preview = rgba.copyOf(); previewAt = ms
+        }
+        val settings = config ?: return
+        val engine = analyzer ?: Analyzer(w,h,settings).also { analyzer = it }
+        val candidates = ArrayList<Candidate>()
+        val data = engine.frame(rgba,time,change,candidates)
+        val frameId = store.add(time,w,h,rgba,candidates)
+        val track = engine.tracker.track
+        data.put("id",frameId).put("time",time).put("displayChangedAt",change ?: JSONObject.NULL)
+        // Transfer track deltas. A streak's first endpoint can change on the second sample.
+        val length = if (data.optBoolean("settling")) 0 else track.size
+        data.put("length",length)
+        if (length > 0 && track.last().time == time) {
+            data.put("append",track.last().json())
+            if (length == 2) data.put("first",track.first().json())
+        }
+        data.optJSONObject("hit")?.let {
+            val wall = project(settings.getJSONArray("matrix").doubles(),Point(it.getDouble("x"),it.getDouble("y")))
+            if (settings.optBoolean("projector") || (wall.x in 0.0..1.0 && wall.y in 0.0..1.0)) store.pin(it.getDouble("time"))
+        }
+        pending.put(data)
+        if (time-lastBatch >= 32 || !data.isNull("hit") || pending.length() >= 12) { flush(); lastBatch = time }
+    }
+    private fun lighting(data: JSONObject,rgba: ByteArray,w: Int,h: Int) {
+        var count = 0; var light = 0.0; var contrast = 0.0
+        val step = max(1,w/48)
+        for (y in step/2 until h step step) for (x in step/2 until w step step) {
+            val point = lightMatrix?.let { project(it,Point((x+.5)/w,(y+.5)/h)) }
+            if (point != null && (point.x !in 0.0..1.0 || point.y !in 0.0..1.0)) continue
+            val i = 4*(y*w+x)
+            val r = rgba[i].toInt() and 255; val g = rgba[i+1].toInt() and 255; val b = rgba[i+2].toInt() and 255
+            count++; light += .2126*r+.7152*g+.0722*b
+            sampleRgb?.let { contrast += maxOf(abs(r-it[0]),abs(g-it[1]),abs(b-it[2])) }
+        }
+        if (count > 0) {
+            data.put("light",(light/count/2.55).roundToInt())
+            if (sampleRgb != null) data.put("contrast",(contrast/count/2.55).roundToInt())
+        }
+    }
+    private inner class Bridge {
+        @JavascriptInterface fun cameras() = try { camera.cameras().toString() } catch (e: Exception) { "[]" }
+        @JavascriptInterface fun fullscreen(enabled: Boolean) { runOnUiThread {
+            if (Build.VERSION.SDK_INT >= 30) {
+                window.insetsController?.apply {
+                    systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    if (enabled) hide(WindowInsets.Type.systemBars()) else show(WindowInsets.Type.systemBars())
+                }
+            } else {
+                window.decorView.systemUiVisibility = if (enabled)
+                    View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    else View.SYSTEM_UI_FLAG_VISIBLE
+            }
+        } }
+        @JavascriptInterface fun start(token: Int,id: String,us: Int,jsNow: Double) {
+            val offset = jsNow-clockMs()
+            runOnUiThread {
+                openToken = token
+                val start = Runnable {
+                    if (openToken == token) capture.post {
+                        activeToken = token; clockOffset = offset; resetTracking(); preview = null
+                        camera.start(id,us.coerceIn(50,33333))
+                    }
+                }
+                if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                    if (foreground) start.run() else reconnect = true
+                } else {
+                    permissionStart = start
+                    requestPermissions(arrayOf(Manifest.permission.CAMERA),1)
+                }
+            }
+        }
+        @JavascriptInterface fun stop() { runOnUiThread {
+            openToken = -1; permissionStart = null
+            capture.post { activeToken = -1; camera.stop(); resetTracking(); preview = null }
+        } }
+        @JavascriptInterface fun tracking(token: Int,json: String) { capture.post {
+            resetTracking()
+            if (json.isNotEmpty()) {
+                val next = JSONObject(json)
+                generation = token; config = next; change = next.optionalDouble("change")
+            }
+        } }
+        @JavascriptInterface fun displayChange(ms: Double) { capture.post { change = ms } }
+        @JavascriptInterface fun lighting(matrix: String,rgb: String) { capture.post {
+            lightMatrix = if (matrix == "null") null else JSONArray(matrix).doubles()
+            sampleRgb = if (rgb == "null") null else JSONArray(rgb).doubles()
+        } }
+        @JavascriptInterface fun exposure(us: Int) { capture.post { camera.exposure(us) } }
+        @JavascriptInterface fun pin(token: Int,anchor: Double) { capture.post { if (token == generation) store.pin(anchor) } }
+        @JavascriptInterface fun beginZip(name: String): Boolean = synchronized(this@MainActivity) {
+            try {
+                finishZip(false)
+                require(Regex("football-sim-throws-[0-9-]+\\.zip").matches(name))
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME,name); put(MediaStore.MediaColumns.MIME_TYPE,"application/zip")
+                    put(MediaStore.MediaColumns.IS_PENDING,1)
+                }
+                zipUri = requireNotNull(contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,values))
+                zipStream = requireNotNull(contentResolver.openOutputStream(zipUri!!)); true
+            } catch (e: Exception) { finishZip(false); false }
+        }
+        @JavascriptInterface fun writeZip(part: String): Boolean = synchronized(this@MainActivity) {
+            try { requireNotNull(zipStream).write(Base64.decode(part,Base64.NO_WRAP)); true }
+            catch (e: Exception) { finishZip(false); false }
+        }
+        @JavascriptInterface fun endZip(success: Boolean) = finishZip(success)
+    }
+    @Synchronized private fun finishZip(success: Boolean): Boolean {
+        val uri = zipUri ?: return false
+        return try {
+            zipStream?.close()
+            if (success) {
+                val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING,0) }
+                check(contentResolver.update(uri,values,null,null) == 1)
+            } else contentResolver.delete(uri,null,null)
+            success
+        } catch (e: Exception) { runCatching { contentResolver.delete(uri,null,null) }; false }
+        finally { zipUri = null; zipStream = null }
+    }
+    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(code,permissions,results)
+        if (code == 1) {
+            val start = permissionStart ?: return
+            permissionStart = null
+            if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                if (foreground) start.run() else reconnect = true
+            } else emit("error",obj("token" to openToken,"message" to "Camera permission is required. Allow Camera in Android settings and try again."))
+        }
+    }
+    override fun onResume() {
+        super.onResume(); foreground = true; web.onResume()
+        if (reconnect) { reconnect = false; emit("reconnect",true) }
+    }
+    override fun onStop() {
+        super.onStop(); foreground = false
+        if (openToken >= 0 && permissionStart == null) {
+            reconnect = true
+            capture.post { camera.stop(); resetTracking() }
+        }
+    }
+    override fun onConfigurationChanged(next: Configuration) {
+        super.onConfigurationChanged(next)
+        val newDegrees = windowManager.defaultDisplay.rotation*90
+        if (newDegrees != displayDegrees) {
+            displayDegrees = newDegrees
+            if (openToken >= 0 && foreground) emit("reconnect",true)
+        }
+    }
+    override fun onDestroy() {
+        capture.post { camera.stop(); resetTracking(); store.close(); thread.quitSafely() }
+        finishZip(false); web.removeJavascriptInterface("FieldlineCamera"); web.destroy(); super.onDestroy()
+    }
+}
+private fun JSONObject.optionalDouble(key: String) = if (isNull(key)) null else getDouble(key)

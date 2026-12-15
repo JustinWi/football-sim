@@ -43,7 +43,7 @@ h2{font-size:1rem;letter-spacing:-.025em}
 .badge.live,.feed-footer .live{color:var(--lime)}
 .badge.live i,.feed-footer i.live{background:var(--lime)}
 .stage{position:relative;aspect-ratio:1.55;background-color:#0d110e;background-image:linear-gradient(#98b98e0d 1px,transparent 1px),linear-gradient(90deg,#98b98e0d 1px,transparent 1px),radial-gradient(ellipse at center,#202a20 0%,#101512 68%);background-size:32px 32px,32px 32px,100% 100%;overflow:hidden;isolation:isolate}
-.stage video,#overlay{position:absolute;inset:0;width:100%;height:100%;display:block}
+.stage video,#native-preview,#overlay{position:absolute;inset:0;width:100%;height:100%;display:block}
 .stage video{object-fit:fill}
 #overlay{touch-action:auto;pointer-events:none}
 .stage.interactive #overlay{pointer-events:auto;touch-action:none;cursor:crosshair}

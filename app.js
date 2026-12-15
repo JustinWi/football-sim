@@ -16,6 +16,12 @@ const fields = {
   minElongation: ['Min. elongation', 1, 100, 'any'], maxElongation: ['Max. elongation', 1, 100, 'any'],
   hueTolerance: ['Hue tolerance (°)', 1, 180, 1], cooldown: ['Hit cooldown (s)', 0, 60, 'any']
 };
+const native = window.FieldlineCamera;
+const previewCanvas = $('native-preview');
+let nativeInfo = null, nativeStats = null, nativeTracking = false, nativeTrack = [];
+let nativeStart = null, previewTimer = null;
+const tracking = () => native ? nativeTracking : !!worker;
+if (native) fields.exposureUs = ['Exposure (µs)',50,33333,1];
 const storageKey = 'fieldline.v0.';
 function read(key, fallback) {
   try { return JSON.parse(localStorage.getItem(storageKey + key)) ?? fallback; }
@@ -27,7 +33,7 @@ function write(key, value) {
 }
 function announce(message = '') { $('notice').textContent = message; }
 const areaScale = key => key.endsWith('Area') ? 100 : 1;
-const settings = { ...defaults };
+const settings = { ...defaults, ...(native && {exposureUs:1000}) };
 const stored = read('settings', {});
 const fieldGroups = {width:'dimensions',height:'dimensions',throwDistance:'speed-settings',foamDiameter:'speed-settings'};
 if ([...$('ball-type').options].some(option => option.value === stored.ballType)) settings.ballType = stored.ballType;
@@ -56,8 +62,10 @@ const sampleCanvas = document.createElement('canvas');
 const sampleContext = sampleCanvas.getContext('2d',{willReadFrequently:true});
 const fallbackCanvas = document.createElement('canvas');
 const fallbackContext = fallbackCanvas.getContext('2d',{willReadFrequently:true});
-const aspect = () => video.videoWidth/video.videoHeight;
-const isLive = () => !!stream && video.videoWidth > 0;
+const feedWidth = () => native ? nativeInfo?.width : video.videoWidth;
+const feedHeight = () => native ? nativeInfo?.height : video.videoHeight;
+const aspect = () => feedWidth()/feedHeight();
+const isLive = () => native ? !!nativeInfo : !!stream && video.videoWidth > 0;
 const calibrationKey = () => 'calibration.' + cameraId;
 const sameAspect = ratio => Math.abs(aspect()/ratio - 1) < 0.015;
 
@@ -80,13 +88,14 @@ function render() {
   $('next').hidden = view !== 'camera';
   $('cal-controls').hidden = !cal;
   for (const id of ['play-controls','play-target','history']) $(id).hidden = !play;
-  video.hidden = !live;
+  video.hidden = !live || !!native;
+  previewCanvas.hidden = !native || !live;
   $('standby').hidden = live;
   $('live-state').innerHTML = '<i></i>' + (live ? 'Live' : 'Offline');
   $('live-state').classList.toggle('live',live);
   $('signal').classList.toggle('live',live);
   $('feed-label').textContent = live ? 'Camera connected' : busy ? 'Connecting camera' : 'Waiting for camera';
-  $('resolution').textContent = live ? video.videoWidth+' × '+video.videoHeight+' PX' : '— × — PX';
+  $('resolution').textContent = live ? feedWidth()+' × '+feedHeight()+' PX' : '— × — PX';
   stage.style.aspectRatio = live ? String(aspect()) : '';
   stage.style.setProperty('--camera-aspect', live ? aspect() : 1.55);
   stage.classList.toggle('interactive', live && (cal || sampling));
@@ -112,10 +121,11 @@ function render() {
   $('corner-list').innerHTML = cornerNames.map((name,i) => '<li class="'+(corners[i]?'set':'')+'">'+name+(corners[i]?' ✓':'')+'</li>').join('');
   $('save-cal').disabled = !live || !validQuad(corners);
   $('reset-cal').disabled = !corners.length;
-  $('play-guide').textContent = !live ? 'Connect a camera to start tracking.' : !matrix ? 'Set the target corners to start tracking.' : worker ? 'Tracking is active. Aim for the bullseye.' : 'Tracking is paused.';
-  $('play-action').textContent = !live ? 'Camera setup' : !matrix ? 'Calibrate target' : worker ? 'Pause tracking' : 'Resume tracking';
+  $('play-guide').textContent = !live ? 'Connect a camera to start tracking.' : !matrix ? 'Set the target corners to start tracking.' : tracking() ? 'Tracking is active. Aim for the bullseye.' : 'Tracking is paused.';
+  $('play-action').textContent = !live ? 'Camera setup' : !matrix ? 'Calibrate target' : tracking() ? 'Pause tracking' : 'Resume tracking';
   $('lighting').hidden = !(cal || (play && $('debug').checked));
   $('debug-tools').hidden = !$('debug').checked;
+  native?.lighting(JSON.stringify(validQuad(corners) ? homography(corners) : null),JSON.stringify(sampleRGB));
   updateLighting();
   drawOverlay();
 }
@@ -133,12 +143,12 @@ $('next').onclick = () => goto('calibrate');
 $('play-action').onclick = () => {
   if (!isLive()) return goto('camera');
   if (!matrix) return goto('calibrate');
-  if (worker) stopTracking(); else startTracking();
+  if (tracking()) stopTracking(); else startTracking();
   render();
 };
 
 function markDisplayChange() {
-  if (presentation === 'projector') displayChangedAt = performance.now();
+  if (presentation === 'projector') { displayChangedAt = performance.now(); native?.displayChange(displayChangedAt); }
 }
 function setFrameStatus(active) {
   const dot = $('tracking-dot');
@@ -149,6 +159,7 @@ function setFrameStatus(active) {
 }
 function setPresentation(mode) {
   presentation = mode;
+  native?.fullscreen(!!mode);
   document.body.dataset.presentation = mode;
   $('projector').hidden = mode !== 'projector';
   $('corner-lights').hidden = mode !== 'corners';
@@ -177,7 +188,7 @@ function enterProjector(expand = true) {
   $('exit-projector').focus({preventScroll:true});
   if (isLive()) startTracking();
   else if (!busy) connect();
-  if (!worker) wake();
+  if (!tracking()) wake();
 }
 function exitPresentation() {
   const wasProjector = presentation === 'projector';
@@ -211,6 +222,12 @@ document.addEventListener('keydown',event => {
 window.addEventListener('resize',markDisplayChange);
 
 async function listCameras(selected = cameraId) {
+  if (native) {
+    const options = JSON.parse(native.cameras()).map(c => new Option(c.label,c.id));
+    source.replaceChildren(new Option('Default rear camera',''),...options);
+    source.value = selected;
+    return;
+  }
   const devices = await navigator.mediaDevices?.enumerateDevices();
   if (!devices) return;
   const options = [new Option('Default rear camera','')];
@@ -221,7 +238,7 @@ async function listCameras(selected = cameraId) {
   source.value = options.some(option => option.value === selected) ? selected : '';
 }
 function refreshCalibration(record) {
-  const imageWidth = video.videoWidth, imageHeight = video.videoHeight;
+  const imageWidth = feedWidth(), imageHeight = feedHeight();
   if (record.imageWidth === imageWidth && record.imageHeight === imageHeight &&
       record.wallWidth === settings.width && record.wallHeight === settings.height && 'intrinsics' in record) return record;
   const updated = {...record,imageWidth,imageHeight,wallWidth:settings.width,wallHeight:settings.height,
@@ -242,16 +259,37 @@ function loadCalibration() {
 function clearHits() {
   hits = []; hitCount = 0; totalScore = 0; totalDistance = 0; lastImpact = null; impactTrack = null; renderHits();
 }
-function disconnect() {
+function disconnect(keepHistory = false) {
   stopTracking();
+  if (native) {
+    nativeStart?.reject(new Error('Camera request replaced.'));
+    nativeStart = null; nativeInfo = nativeStats = null; native.stop();
+    clearTimeout(previewTimer);
+  }
   for (const track of stream?.getTracks() || []) track.stop();
   stream = null; video.srcObject = null; cameraId = ''; matrix = null;
-  corners = []; savedAspect = 0; sessionCalibration = null; sampling = false; dragging = null; clearHits();
+  corners = []; savedAspect = 0; sessionCalibration = null; sampling = false; dragging = null;
+  if (!keepHistory) clearHits();
 }
-async function connect(device = source.value) {
+async function connect(device = source.value, resumeSession = false) {
   const token = ++requestId;
-  disconnect(); busy = true; render(); announce();
+  const oldCamera = cameraId, wasTracking = tracking();
+  disconnect(resumeSession); busy = true; render(); announce();
   try {
+    if (native) {
+      const info = await new Promise((resolve,reject) => {
+        nativeStart = {resolve,reject};
+        native.start(token,device,settings.exposureUs,performance.now());
+      });
+      if (token !== requestId) return false;
+      nativeInfo = info;
+      cameraId = 'camera2.'+info.id+'.'+info.rotation;
+      if (resumeSession && oldCamera !== cameraId) clearHits();
+      loadCalibration(); await listCameras(info.id);
+      if (view === 'play' && (!resumeSession || wasTracking)) startTracking();
+      refreshPreview(token);
+      return true;
+    }
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('Open the app on HTTPS or localhost to enable a camera.');
     const camera = device ? {deviceId:{exact:device}} : {facingMode:'environment'};
     const media = await navigator.mediaDevices.getUserMedia({ audio:false,video:{...camera,width:{ideal:1280,max:1280},height:{ideal:720,max:720},frameRate:{ideal:60}} });
@@ -280,6 +318,64 @@ async function connect(device = source.value) {
     $('camera-help').textContent = message; announce(message); return false;
   } finally { if (token === requestId) { busy = false; render(); } }
 }
+async function refreshPreview(token) {
+  if (token !== requestId || !nativeInfo) return;
+  if (presentation !== 'projector' && !document.hidden) {
+    const {width,height} = nativeInfo;
+    try {
+      const response = await fetch('./preview',{cache:'no-store'});
+      if (response.ok) {
+        const pixels = new Uint8ClampedArray(await response.arrayBuffer());
+        if (token === requestId && pixels.length === width*height*4) {
+          if (previewCanvas.width !== width || previewCanvas.height !== height) {
+            previewCanvas.width = width; previewCanvas.height = height;
+          }
+          previewCanvas.getContext('2d',{willReadFrequently:true}).putImageData(new ImageData(pixels,width,height),0,0);
+        }
+      }
+    } catch { /* A camera switch can invalidate a pending preview. */ }
+  }
+  if (token === requestId && nativeInfo) previewTimer = setTimeout(() => refreshPreview(token),60);
+}
+if (native) window.fieldlineEvent = (name,data) => {
+  if (name === 'notice') return announce(data);
+  if (name === 'reconnect') return connect(source.value,true);
+  if (name === 'frames') {
+    if (!nativeTracking || data.generation !== generation) return;
+    for (const f of data.items) {
+      if (!f.length) nativeTrack = [];
+      else if (f.append) {
+        nativeTrack = [...nativeTrack,f.append].slice(-f.length);
+        if (f.first) nativeTrack[0] = f.first;
+      }
+      f.track = nativeTrack;
+      f.width = nativeInfo.width; f.height = nativeInfo.height;
+      lastCaptureTime = f.time;
+      captureFrame(f);
+      if (f.displayChangedAt !== displayChangedAt) continue;
+      result = f;
+      if (f.hit) { impactTrack = {hit:f.hit,points:f.hitTrack}; recordHit(f.hit); }
+      else if (impactTrack && f.track.some(p => p.time === impactTrack.points[0]?.time)) impactTrack.points = f.track;
+    }
+    if (presentation === 'projector') {
+      setFrameStatus(true); clearTimeout(frameTimeout);
+      frameTimeout = setTimeout(() => setFrameStatus(false),1000);
+    } else if ($('debug').checked) drawOverlay();
+    return;
+  }
+  if (data.token !== requestId) return;
+  if (name === 'stats') { nativeStats = data; updateLighting(); }
+  if (name === 'ready') {
+    if (nativeStart) { nativeStart.resolve(data); nativeStart = null; }
+    else {
+      stopTracking(); nativeInfo = data; nativeStats = null; loadCalibration(); startTracking(); render();
+    }
+  }
+  if (name === 'error') {
+    if (nativeStart) { nativeStart.reject(new Error(data.message)); nativeStart = null; }
+    else { disconnect(); render(); announce(data.message); }
+  }
+};
 $('enable').onclick = () => connect();
 source.onchange = () => connect(source.value);
 navigator.mediaDevices?.addEventListener('devicechange',() => listCameras().catch(() => {}));
@@ -302,10 +398,10 @@ function position(event) {
   return { x:clamp((event.clientX-rect.left)/rect.width), y:clamp((event.clientY-rect.top)/rect.height) };
 }
 function pickColor(p) {
-  const x = Math.min(video.videoWidth-1,Math.floor(p.x*video.videoWidth));
-  const y = Math.min(video.videoHeight-1,Math.floor(p.y*video.videoHeight));
+  const x = Math.min(feedWidth()-1,Math.floor(p.x*feedWidth()));
+  const y = Math.min(feedHeight()-1,Math.floor(p.y*feedHeight()));
   sampleCanvas.width = sampleCanvas.height = 1;
-  sampleContext.drawImage(video,x,y,1,1,0,0,1,1);
+  sampleContext.drawImage(native ? previewCanvas : video,x,y,1,1,0,0,1,1);
   const rgb = Array.from(sampleContext.getImageData(0,0,1,1).data.slice(0,3));
   const picked = hue(...rgb);
   if (picked === null) { announce('Tap a brighter, more saturated part of the ball.'); return; }
@@ -465,7 +561,7 @@ function recordHit(cameraPoint) {
 }
 
 async function wake() {
-  if ((!worker && presentation !== 'projector') || document.hidden || !navigator.wakeLock || lock) return;
+  if ((!tracking() && presentation !== 'projector') || document.hidden || !navigator.wakeLock || lock) return;
   const epoch = ++lockEpoch;
   try {
     const handle = await navigator.wakeLock.request('screen');
@@ -476,6 +572,7 @@ async function wake() {
 }
 function stopTracking() {
   generation++;
+  if (nativeTracking) { nativeTracking = false; nativeTrack = []; native.tracking(generation,''); }
   for (const record of records) {
     if (record.collecting) { record.collecting = false; record.captureEnded = 'tracking stopped'; }
   }
@@ -538,11 +635,17 @@ function processFrame(now, metadata) {
   schedule();
 }
 function startTracking() {
-  if (!isLive() || !matrix || view !== 'play' || worker) return;
+  if (!isLive() || !matrix || view !== 'play' || tracking()) return;
   const projector = presentation === 'projector';
   // A covered video need not present frames to the compositor. Poll decoded frames while projecting.
   useVideoCallback = !projector && !!video.requestVideoFrameCallback;
   displayChangedAt = projector ? performance.now() : null;
+  if (native) {
+    nativeTracking = true; nativeTrack = [];
+    native.tracking(generation,JSON.stringify({settings,corners,matrix,color,projector,
+      camera:sessionCalibration.intrinsics,change:displayChangedAt}));
+    wake(); return;
+  }
   lastVideoTime = -1;
   fallbackDelivery = Promise.resolve();
   try {
@@ -565,7 +668,7 @@ function startTracking() {
   } catch (error) { trackingError(error.message); }
 }
 document.addEventListener('visibilitychange',() => {
-  if (!document.hidden && worker) { stopTracking(); startTracking(); render(); }
+  if (!document.hidden && tracking()) { stopTracking(); startTracking(); render(); }
   else if (!document.hidden && presentation === 'projector') wake();
 });
 window.addEventListener('pagehide',() => { requestId++; busy = false; disconnect(); render(); });
@@ -602,10 +705,11 @@ $('settings-form').onsubmit = event => {
       input.reportValidity(); return;
     }
   }
-  const resume = !!worker;
+  const resume = tracking();
   stopTracking();
   if (settings.width !== next.width || settings.height !== next.height) clearHits();
   Object.assign(settings,next); write('settings',settings);
+  native?.exposure(settings.exposureUs);
   if (isLive() && matrix && sessionCalibration) sessionCalibration = refreshCalibration(sessionCalibration);
   $('settings').close(); if (resume) startTracking();
   render(); announce('Settings saved.');
@@ -617,10 +721,10 @@ let ring = [], ringBytes = 0, throwNumber = 0;
 let fpsStart = null, frameCount = 0, measuredFps = null;
 function captureFrame(data) {
   const {time,width,height,jpeg,candidates,ball} = data;
-  const frame = {time,width,height,jpeg,candidates,ball};
-  frame.bytes = jpeg.size + 512 + candidates.length*448;
+  const frame = native ? {time,width,height,nativeId:data.id,ball} : {time,width,height,jpeg,candidates,ball};
+  frame.bytes = native ? 512 : jpeg.size + 512 + candidates.length*448;
   ring.push(frame); ringBytes += frame.bytes;
-  while (ring.length && (time-ring[0].time > 3000 || ringBytes > 30_000_000)) ringBytes -= ring.shift().bytes;
+  while (ring.length && (time-ring[0].time > (native ? 2000 : 3000) || ringBytes > 30_000_000)) ringBytes -= ring.shift().bytes;
   let reviewChanged = false;
   for (const record of records) {
     if (!record.collecting) continue;
@@ -650,11 +754,13 @@ function captureFrame(data) {
 function freezeThrow(trigger,anchor,pick = null,track = [],speed = null) {
   const frames = ring.filter(f => f.time >= anchor-1500 && f.time <= anchor+1000);
   if (!frames.length && trigger !== 'missed') return;
-  const camera = stream.getVideoTracks()[0];
+  const camera = stream?.getVideoTracks()[0];
+  if (native) native.pin(generation,anchor);
   const record = {id:++throwNumber,trigger,anchor,pick,speed,track:track.slice(),frames,
     collecting:ring.at(-1).time < anchor+1000,label:trigger === 'missed' ? {kind:'missed'} : null,
     calibration:{matrix:[...matrix],corners:corners.map(p => ({...p})),aspect:savedAspect,fill,intrinsics:sessionCalibration.intrinsics},
-    settings:{...settings,color,sampleRGB,projector:presentation === 'projector'},camera:{label:camera.label,...camera.getSettings(),measuredFps}};
+    settings:{...settings,color,sampleRGB,projector:presentation === 'projector'},
+    camera:native ? {...nativeInfo,...nativeStats,measuredFps:nativeStats?.measured} : {label:camera.label,...camera.getSettings(),measuredFps}};
   if (!pick) record.track = frames.filter(f => f.ball).map(f => ({x:f.ball.x,y:f.ball.y,time:f.time,position3D:f.ball.position3D}));
   records.push(record);
   archiveOlderThrows();
@@ -664,6 +770,7 @@ function archiveOlderThrows() {
   while (records.length > 20 && !records[0].collecting) {
     // Release the older review object graph. Browser-managed blobs retain its export data.
     const old = records.shift();
+    if (native) { archived.push(old); continue; }
     const {frames,...metadata} = old;
     const images = [], offsets = [];
     let offset = 0;
@@ -675,7 +782,7 @@ function archiveOlderThrows() {
   }
 }
 function missedThrow() {
-  if (!worker || !ring.length || !matrix) return;
+  if (!tracking() || !ring.length || !matrix) return;
   freezeThrow('missed',lastCaptureTime ?? ring.at(-1).time);
   announce('Missed throw recorded. Open Review throws to mark the impact.');
 }
@@ -684,12 +791,21 @@ $('missed').onclick = missedThrow;
 $('projector-missed').onclick = event => { event.stopPropagation(); missedThrow(); };
 
 function updateLighting() {
-  if ($('lighting').hidden) return;
+  $('native-status').hidden = !nativeInfo;
+  if ($('lighting').hidden && !nativeInfo) return;
   const fps = stream?.getVideoTracks()[0]?.getSettings().frameRate;
   $('fps').textContent = 'Camera '+(fps ? fps.toFixed(1) : '—')+' fps · Processed '+(measuredFps?.toFixed(1) ?? '—')+' fps';
-  let light = null, contrast = null;
+  let light = nativeStats?.light ?? null, contrast = nativeStats?.contrast ?? null;
+  if (nativeInfo) {
+    const s = nativeStats;
+    const exposure = s?.exposureUs ? (s.exposureUs/1000).toFixed(2)+' ms' : '—';
+    $('fps').textContent = nativeInfo.mode+' '+nativeInfo.low+(nativeInfo.low === nativeInfo.fps ? '' : '–'+nativeInfo.fps)+
+      ' fps · Measured '+(s?.measured?.toFixed(1) ?? '—')+' fps · Exposure '+exposure+
+      (s?.manual ? ' (manual)' : ' (auto)')+' · ISO '+(s?.iso ?? '—')+' · Dropped '+(s?.estimatedDrops ? '≈' : '')+(s?.dropped ?? '—');
+    $('native-status').textContent = $('fps').textContent;
+  }
   const calibrated = validQuad(corners);
-  if (isLive() && video.readyState >= 2) {
+  if (!native && isLive() && video.readyState >= 2) {
     const w = 48, h = Math.max(1,Math.round(w/aspect()));
     sampleCanvas.width = w; sampleCanvas.height = h;
     sampleContext.drawImage(video,0,0,w,h);
@@ -752,13 +868,23 @@ function drawReview() {
   if (!hasFrames) return;
   const f = r.frames[frameIndex], img = $('review-image'), canvas = $('review-overlay');
   releaseReviewImage();
-  img.width = f.width; img.height = f.height; img.src = imageURL = URL.createObjectURL(f.jpeg);
+  img.width = f.width; img.height = f.height;
+  if (native) {
+    const path = './frame?id='+f.nativeId;
+    if (img.getAttribute('src') !== path) img.src = path;
+    if (!f.candidates && !f.loading) {
+      f.loading = true;
+      readCandidates(f).then(() => { if (reviewing?.frames[frameIndex] === f && $('review').open) drawReview(); })
+        .catch(error => { $('export-status').textContent = error.message; })
+        .finally(() => { delete f.loading; });
+    }
+  } else img.src = imageURL = URL.createObjectURL(f.jpeg);
   // Draw at display resolution so rejection labels remain legible on a phone.
   canvas.width = Math.max(f.width,canvas.clientWidth || f.width);
   canvas.height = Math.round(canvas.width*f.height/f.width);
   const ctx = canvas.getContext('2d'), w = canvas.width, h = canvas.height;
   ctx.lineWidth = 2; ctx.font = '12px sans-serif';
-  for (const c of f.candidates) {
+  for (const c of f.candidates ?? []) {
     const [x,y,bw,bh] = c.box;
     ctx.strokeStyle = c.accepted ? '#69ff72' : '#acacac'; ctx.strokeRect(x*w,y*h,bw*w,bh*h);
     if (c.reason) {
@@ -818,7 +944,15 @@ $('review-overlay').onclick = event => {
   correcting = false; drawReview();
 };
 
-function frameMetadata({jpeg,bytes,...frame}) { return frame; }
+async function nativeResource(path,id) {
+  const response = await fetch('./'+path+'?id='+id);
+  if (!response.ok) throw new Error('Recorded frame '+id+' is unavailable.');
+  return response;
+}
+async function readCandidates(frame) {
+  frame.candidates = await (await nativeResource('candidates',frame.nativeId)).json();
+}
+function frameMetadata({jpeg,bytes,nativeId,loading,...frame}) { return frame; }
 
 // ZIP32, method 0 (stored). All names generated below are ASCII.
 const crcTable = Uint32Array.from({length:256},(_,i) => {
@@ -861,6 +995,7 @@ async function exportSession() {
   // Snapshot labels, settings and frame membership before yielding to the live camera.
   const saved = records.map(r => ({...r,frames:r.frames.slice(),track:r.track.slice()}));
   for (const old of archive) {
+    if (native) { saved.push(old); continue; }
     const r = JSON.parse(await old.metadata.text());
     r.frames.forEach((f,i) => { f.jpeg = old.images.slice(old.offsets[i],old.offsets[i+1] ?? old.images.size,'image/jpeg'); });
     saved.push(r);
@@ -879,13 +1014,15 @@ async function exportSession() {
     if (record.pick && frames[nearest]) {
       description.pick = {...record.pick,frameIndex:nearest,image:{x:record.pick.x*frames[nearest].width,y:record.pick.y*frames[nearest].height}};
     }
-    frames.forEach((frame,i) => {
+    for (const [i,frame] of frames.entries()) {
+      if (native && !frame.candidates) await readCandidates(frame);
+      const blob = native ? await (await nativeResource('frame',frame.nativeId)).blob() : frame.jpeg;
       const image = dir+'frame-'+i+'.jpg', meta = {...frameMetadata(frame),frameIndex:i,image};
       description.frames.push(meta);
-      images.push({name:image,blob:frame.jpeg,meta,protected:i === nearest || i === record.label?.frameIndex,
+      images.push({name:image,blob,meta,protected:i === nearest || i === record.label?.frameIndex,
         distance:Math.min(Math.abs(frame.time-record.anchor),Math.abs(frame.time-corrected))});
-      total += zipCost(image,frame.jpeg.size);
-    });
+      total += zipCost(image,blob.size);
+    }
     const name = dir+'record.json', size = jsonBlob(description).size;
     descriptions.push({name,description}); total += zipCost(name,size);
   }
@@ -936,6 +1073,18 @@ $('export-throws').onclick = async () => {
   try {
     const file = await exportSession();
     if (!$('review').open) return;
+    if (native) {
+      if (!native.beginZip(file.name)) throw new Error('Could not open Downloads.');
+      try {
+        for (let offset = 0; offset < file.size; offset += 32768) {
+          const chunk = new Uint8Array(await file.slice(offset,offset+32768).arrayBuffer());
+          if (!native.writeZip(btoa(String.fromCharCode(...chunk)))) throw new Error('Could not write ZIP.');
+        }
+        if (!native.endZip(true)) throw new Error('Could not finish ZIP.');
+      } catch (error) { native.endZip(false); throw error; }
+      $('export-status').textContent = 'Saved to Downloads · '+file.name;
+      return;
+    }
     prepared = file;
     const link = $('save-zip');
     link.href = URL.createObjectURL(file); link.download = file.name; link.hidden = false;

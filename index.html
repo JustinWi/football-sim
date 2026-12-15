@@ -40,6 +40,7 @@
       <div class="panel-title"><div class="heading"><svg><use href="#i-camera"/></svg><h2>Camera feed</h2></div><span class="badge" id="live-state"><i></i>Offline</span></div>
       <div id="stage" class="stage">
         <video id="video" autoplay playsinline muted hidden></video>
+        <canvas id="native-preview" aria-label="Live camera" hidden></canvas>
         <svg id="overlay" viewBox="0 0 1 1" preserveAspectRatio="none" aria-label="Camera calibration and tracking overlay"></svg>
         <div class="reticle" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
         <div id="stage-guide" hidden></div>
@@ -51,6 +52,7 @@
       <section id="camera-controls" class="panel">
         <div class="panel-title"><div class="heading"><svg><use href="#i-sliders"/></svg><h2>Camera controls</h2></div></div>
         <div class="panel-body"><label for="source">Camera source</label><select id="source"><option value="">Default rear camera</option></select>
+          <p class="hint" id="native-status" hidden></p>
           <div class="divider"></div><div class="label-row"><label>Ball color</label><span class="micro">Optional</span></div>
           <p class="hint">Use an orange or neon-green ball against the blue projection. Sample its color to improve tracking.</p>
           <div class="sample-row"><button id="sample" class="secondary wide"><svg><use href="#i-drop"/></svg><span>Pick ball color</span></button><button id="clear-color" class="secondary" hidden aria-label="Clear sampled color">×</button></div>
