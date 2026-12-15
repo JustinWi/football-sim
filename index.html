@@ -34,7 +34,7 @@
 </aside>
 <main>
   <header class="page-header"><div><h1 id="title">Camera setup</h1><p id="intro">Connect your camera and frame the entire target area.</p></div>
-    <button id="open-settings" class="secondary"><svg><use href="#i-sliders"/></svg>Settings</button></header>
+    <div class="header-actions"><button id="open-projector" class="primary" hidden><svg><use href="#i-screen"/></svg>Projector mode</button><button id="open-settings" class="secondary"><svg><use href="#i-sliders"/></svg>Settings</button></div></header>
   <div class="layout">
     <section class="panel feed">
       <div class="panel-title"><div class="heading"><svg><use href="#i-camera"/></svg><h2>Camera feed</h2></div><span class="badge" id="live-state"><i></i>Offline</span></div>
@@ -52,13 +52,14 @@
         <div class="panel-title"><div class="heading"><svg><use href="#i-sliders"/></svg><h2>Camera controls</h2></div></div>
         <div class="panel-body"><label for="source">Camera source</label><select id="source"><option value="">Default rear camera</option></select>
           <div class="divider"></div><div class="label-row"><label>Ball color</label><span class="micro">Optional</span></div>
-          <p class="hint">Sample your ball’s color to improve tracking.</p>
+          <p class="hint">Use an orange or neon-green ball against the blue projection. Sample its color to improve tracking.</p>
           <div class="sample-row"><button id="sample" class="secondary wide"><svg><use href="#i-drop"/></svg><span>Pick ball color</span></button><button id="clear-color" class="secondary" hidden aria-label="Clear sampled color">×</button></div>
         </div>
       </section>
       <section id="cal-controls" class="panel" hidden>
         <div class="panel-title"><div class="heading"><svg><use href="#i-cal"/></svg><h2>Target corners</h2></div></div>
         <div class="panel-body"><p id="cal-guide" class="hint"></p><ol id="corner-list"></ol>
+        <button id="project-corners" class="secondary wide">Project corner markers</button>
         <button id="save-cal" class="primary wide">Save calibration</button><button id="reset-cal" class="plain wide">Reset corners</button></div>
       </section>
       <section id="target-info" class="panel">
@@ -76,6 +77,17 @@
   </div>
   <p role="status" id="notice"></p>
 </main>
+<div id="corner-lights" hidden aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+<section id="projector" hidden aria-label="Projected target">
+  <svg id="projected-rings" preserveAspectRatio="none" aria-hidden="true"></svg>
+  <div id="projected-markers" aria-hidden="true"></div>
+  <div class="projection-distance"><span>From center</span><strong id="projected-distance">—</strong> <small>in</small><span id="projected-points"></span></div>
+  <div class="projection-actions"><i id="tracking-dot" role="img" aria-label="No tracking frames"></i>
+    <button id="setup-projection" class="screen-button" hidden>Set corners</button>
+    <button id="expand-projector" class="screen-button" aria-label="Full screen" hidden><svg><use href="#i-expand"/></svg></button>
+    <button id="exit-projector" class="screen-button">Exit</button></div>
+  <dl class="projection-stats"><div><dt>Score</dt><dd id="projected-score">0</dd></div><div><dt>Throws</dt><dd id="projected-throws">0</dd></div><div><dt>Average distance</dt><dd><span id="projected-average">—</span> <small>in</small></dd></div></dl>
+</section>
 <dialog id="settings"><form id="settings-form"><div class="panel-title"><h2>Settings</h2><button type="button" id="close-settings" class="icon-btn" aria-label="Close settings"><svg><use href="#i-x"/></svg></button></div>
   <div class="settings-body"><h3>Target dimensions</h3><div class="fields" id="dimensions"></div><h3>Ball detection</h3><div class="fields" id="thresholds"></div></div>
   <div class="dialog-actions"><button type="button" id="cancel-settings" class="secondary">Cancel</button><button class="primary">Save settings</button></div></form></dialog>

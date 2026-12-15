@@ -51,6 +51,14 @@ export function inches(point, settings) {
   return { x, y, distance: Math.hypot(x, y) };
 }
 
+// Five equal-width rings in wall inches. The outer ring touches the shorter edges.
+export const ringScores = [10, 7, 5, 3, 1];
+export const targetRadius = settings => Math.min(settings.width, settings.height) / 2;
+export function scoreDistance(distance, settings) {
+  const radius = targetRadius(settings);
+  return ringScores.find((_, i) => distance <= radius * (i + 1) / ringScores.length) ?? 0;
+}
+
 export function hue(r, g, b) {
   const max = Math.max(r, g, b), delta = max - Math.min(r, g, b);
   if (delta < 12 || delta < max * 0.16) return null;
@@ -86,7 +94,7 @@ export function components(mask, width, height, queue = new Int32Array(mask.leng
   return blobs;
 }
 
-export function createDetector(width, height, corners, settings = defaults, color = null) {
+export function createDetector(width, height, corners, settings = defaults, color = null, includeOutside = false) {
   const n = width*height, bg = new Float32Array(3*n);
   const mask = new Uint8Array(n), queue = new Int32Array(n), inside = new Uint8Array(n);
   const matrix = homography(corners);
@@ -95,9 +103,10 @@ export function createDetector(width, height, corners, settings = defaults, colo
     const p = project(matrix, { x: (i%width+0.5)/width, y: (Math.floor(i/width)+0.5)/height });
     if (p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1) { inside[i] = 1; targetPixels++; }
   }
-  return (rgba, previous = null) => {
+  return (rgba, previous = null, resetBackground = false) => {
+    if (resetBackground) ready = false;
     for (let i = 0; i < n; i++) {
-      if (!inside[i]) continue;
+      if (!includeOutside && !inside[i]) continue;
       const s = i*4, d = i*3;
       const r = rgba[s], g = rgba[s+1], b = rgba[s+2];
       const dr = r-bg[d], dg = g-bg[d+1], db = b-bg[d+2];
@@ -121,7 +130,7 @@ export function createDetector(width, height, corners, settings = defaults, colo
       const score = previous ? Math.sqrt(area)/(0.025 + Math.hypot(x-previous.x, y-previous.y)) : area;
       if (score > bestScore) {
         bestScore = score;
-        best = { x, y, box: [blob.left/width, blob.top/height,
+        best = { x, y, area, box: [blob.left/width, blob.top/height,
           (blob.right-blob.left+1)/width, (blob.bottom-blob.top+1)/height] };
       }
     }
@@ -130,59 +139,110 @@ export function createDetector(width, height, corners, settings = defaults, colo
 }
 
 // Track normalized camera positions, with timestamps in milliseconds.
+// The impact is the earliest abrupt change (turn over 60 degrees or a speed drop over 50%),
+// refined to the smallest blob within 2 frames: the ball is farthest from the camera at the wall.
+const turnCos = 0.5, speedDrop = 0.5, areaWindow = 2, fallWindow = 1000;
 export function createTracker(cooldown = defaults.cooldown) {
-  let track = [], lastHit = -Infinity, latched = false, qualified = false;
+  let track = [], lastHit = -Infinity, latched = false, qualified = false, candidate = null;
+  const sized = p => Number.isFinite(p.area);
+  // Smallest area in [from, to]; ties go to the frame closest to `near`. Without areas, `near` wins.
+  function smallest(from, to, near) {
+    let best = near;
+    for (let i = Math.max(0,from); i <= Math.min(track.length-1,to); i++) {
+      const p = track[i], b = track[best];
+      if (!sized(p)) continue;
+      if (!sized(b) || p.area < b.area || (p.area === b.area && Math.abs(i-near) < Math.abs(best-near))) best = i;
+    }
+    return track[best];
+  }
   function impact(point, time) {
-    latched = true;
+    latched = true; candidate = null;
     if (time-lastHit < cooldown*1000) return null;
     lastHit = time;
-    return point;
+    return { x: point.x, y: point.y, time: point.time };
+  }
+  // A track that ends without an impact: the abrupt change if one was seen, else the smallest blob.
+  function finish(time) {
+    if (latched || !qualified) return null;
+    const index = candidate ? track.indexOf(candidate) : -1;
+    if (index >= 0) return impact(smallest(index-areaWindow,index+areaWindow,index),time);
+    return impact(smallest(0,track.length-1,track.length-1),time);
   }
   return {
     get track() { return track; },
+    resetTrack() { track = []; latched = false; qualified = false; candidate = null; },
     update(point, time) {
       const last = track.at(-1);
       let hit = null;
       if (last && (time-last.time > 150 || (point && Math.hypot(point.x-last.x,point.y-last.y) > 0.35))) {
-        if (!latched && qualified) hit = impact(last,time);
-        track = []; latched = false; qualified = false;
+        hit = finish(time);
+        track = []; latched = false; qualified = false; candidate = null;
       }
       if (!point) return hit;
-      const current = { x: point.x, y: point.y, time };
+      // A repeated video frame yields the identical blob; treating it as a stop would fake an impact.
+      const previous = track.at(-1);
+      if (previous && point.x === previous.x && point.y === previous.y) return hit;
+      const current = { x: point.x, y: point.y, time, area: Number.isFinite(point.area) ? point.area : null };
       track.push(current);
       if (track.length > 40) track.shift();
       if (track.length === 2) {
-        const distance = Math.hypot(current.x-track[0].x,current.y-track[0].y);
+        const dx = current.x-track[0].x, dy = current.y-track[0].y, distance = Math.hypot(dx,dy);
         qualified = distance >= 0.004 && distance/Math.max(1,time-track[0].time) >= 0.0001;
+        // Downward motion just after an impact is the ball falling, not a new throw.
+        if (time-lastHit < fallWindow && dy > Math.abs(dx)) latched = true;
       }
-      if (track.length < 3 || latched) return hit;
+      if (latched) return hit;
+      if (candidate) {
+        const index = track.indexOf(candidate);
+        if (index < 0 || track.length-1 >= index+areaWindow) return hit ?? finish(time);
+        return hit;
+      }
+      if (track.length < 3) return hit;
       const a = track.at(-3), b = track.at(-2);
       const dx = b.x-a.x, dy = b.y-a.y, nx = current.x-b.x, ny = current.y-b.y;
-      const speed = Math.hypot(dx,dy)/Math.max(1,b.time-a.time);
-      const nextSpeed = Math.hypot(nx,ny)/Math.max(1,time-b.time);
-      if (Math.hypot(dx,dy) >= 0.004 && speed >= 0.0001) {
+      const step = Math.hypot(dx,dy), nextStep = Math.hypot(nx,ny);
+      const speed = step/Math.max(1,b.time-a.time);
+      const nextSpeed = nextStep/Math.max(1,time-b.time);
+      if (step >= 0.004 && speed >= 0.0001) {
         qualified = true;
-        if (dx*nx + dy*ny < 0 || nextSpeed < speed*0.28) hit = impact(b,time);
+        const turned = nextStep > 0 && (dx*nx + dy*ny)/(step*nextStep) < turnCos;
+        if (turned || nextSpeed < speed*speedDrop) candidate = b;
       }
       return hit;
     }
   };
 }
 
+export function createFrameAnalyzer(width, height, config) {
+  const detect = createDetector(width, height, config.corners, config.settings, config.color, config.projector);
+  const tracker = createTracker(config.settings.cooldown);
+  let backgroundChange = null;
+  return (rgba, time, displayChangedAt = null) => {
+    if (displayChangedAt !== null && time < displayChangedAt + 400) {
+      return {ball:null, hit:null, track:[]};
+    }
+    const reset = displayChangedAt !== backgroundChange;
+    if (reset) tracker.resetTrack();
+    backgroundChange = displayChangedAt;
+    const ball = detect(rgba, tracker.track.at(-1), reset);
+    const hit = tracker.update(ball, time);
+    return {ball, hit, track:tracker.track};
+  };
+}
+
 if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScope) {
-  let config, detect, tracker, context, size;
+  let config, analyze, context, size;
   self.onmessage = ({ data }) => {
     if (data.config) {
       config = data.config;
-      detect = null;
-      tracker = createTracker(config.settings.cooldown);
+      analyze = null;
       return;
     }
-    const { frame, width, height, pixels, time, generation } = data;
+    const { frame, width, height, pixels, time, generation, displayChangedAt } = data;
     try {
-      if (!detect || size !== width+'x'+height) {
+      if (!analyze || size !== width+'x'+height) {
         size = width+'x'+height;
-        detect = createDetector(width,height,config.corners,config.settings,config.color);
+        analyze = createFrameAnalyzer(width,height,config);
         context = frame ? new OffscreenCanvas(width,height).getContext('2d',{willReadFrequently:true}) : null;
       }
       let rgba = pixels;
@@ -190,9 +250,7 @@ if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScop
         context.drawImage(frame,0,0,width,height);
         rgba = context.getImageData(0,0,width,height).data;
       }
-      const ball = detect(rgba, tracker.track.at(-1));
-      const hit = tracker.update(ball,time);
-      self.postMessage({ generation, ball, hit, track: tracker.track });
+      self.postMessage({generation, displayChangedAt, ...analyze(rgba,time,displayChangedAt)});
     } catch (error) {
       self.postMessage({ generation, error: error.message });
     } finally {

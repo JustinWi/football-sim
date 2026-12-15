@@ -105,3 +105,66 @@ dialog form{display:flex;flex-direction:column;max-height:90dvh}
 @media(max-width:640px){.rail{flex-wrap:wrap;gap:12px;padding:14px 16px 8px}.brand strong{font-size:1.35rem}.brand small{font-size:.51rem}nav{width:100%;gap:6px}nav button{justify-content:center;font-size:.86rem;padding:9px 6px}main{padding:22px 14px}.layout{display:flex;flex-direction:column;gap:14px}.layout>*{width:100%}.controls{gap:12px}.page-header{align-items:start}.page-header p{font-size:.84rem}.page-header>.secondary{padding:9px 10px;font-size:.78rem}.stage{aspect-ratio:1.25}.panel-title{min-height:49px}.feed-footer{font-size:.56rem}.lens{width:50px;height:50px}body[data-view=play] #play-target{order:-1}}
 @media(max-height:460px) and (min-width:641px){main{padding-top:13px}.page-header h1{font-size:1.75rem;margin:3px 0}.page-header{margin-bottom:12px}.stage{aspect-ratio:1.9}.standby{gap:4px}.lens{width:36px;height:36px;margin:0}.lens svg{width:23px;height:23px}.standby .primary{margin-top:3px}}
 @media(prefers-reduced-motion:reduce){.map-flash{animation:none}}
+
+.header-actions{display:flex;align-items:center;gap:10px}
+#open-projector{min-height:50px;padding-inline:20px;font-size:1rem}
+#project-corners{margin-bottom:10px}
+@media(max-width:640px){body[data-view=play] .page-header{flex-wrap:wrap}}
+@media(min-aspect-ratio:4/5){
+  body[data-view=play] .layout{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-areas:"feed map" "controls history"}
+  body[data-view=play] .feed{grid-area:feed}
+  body[data-view=play] #play-target{grid-area:map}
+  body[data-view=play] .controls{grid-area:controls}
+  body[data-view=play] #history{grid-area:history}
+}
+@media(min-aspect-ratio:4/5) and (max-height:460px){
+  body[data-view=play] .page-header p{display:none}
+  body[data-view=play] .map-wrap{padding:4px}
+  body[data-view=play] .panel-title{min-height:36px}
+  body[data-view=play] .stage{max-width:calc(42dvh * var(--camera-aspect));margin:auto}
+  body[data-view=play] #map{width:min(100%,calc(42dvh * var(--map-aspect)))}
+  body[data-view=play] .feed-footer,body[data-view=play] .hit-readout{padding-block:5px}
+}
+
+/* The phone and the wall share the same viewport, including during calibration. */
+body[data-presentation=corners]{background:#101329;min-height:100dvh}
+body[data-presentation=corners] :is(.rail,.page-header,#target-info,.feed .panel-title,.feed-footer){display:none}
+body[data-presentation=corners] main{margin:0;max-width:none;padding:clamp(24px,6vmin,64px)}
+body[data-presentation=corners] .layout{min-height:86dvh;display:grid;align-content:center;align-items:center;grid-template-columns:minmax(0,2fr) minmax(180px,1fr)}
+body[data-presentation=corners] .stage{max-width:calc(82dvh * var(--camera-aspect));margin:auto}
+body[data-presentation=corners] .controls{grid-row:auto}
+body[data-presentation=corners] #corner-list{display:none}
+@media(max-aspect-ratio:4/5){
+  body[data-presentation=corners] .layout{display:flex;flex-direction:column;justify-content:center}
+  body[data-presentation=corners] .layout>*{width:100%}
+}
+#corner-lights{position:fixed;inset:0;pointer-events:none;z-index:5}
+#corner-lights i{position:absolute;width:7vmin;height:7vmin;border:0 solid white;filter:drop-shadow(0 0 3px #657fff)}
+#corner-lights i:nth-child(1){top:0;left:0;border-width:7px 0 0 7px}
+#corner-lights i:nth-child(2){top:0;right:0;border-width:7px 7px 0 0}
+#corner-lights i:nth-child(3){bottom:0;right:0;border-width:0 7px 7px 0}
+#corner-lights i:nth-child(4){bottom:0;left:0;border-width:0 0 7px 7px}
+
+body[data-presentation=projector]{overflow:hidden}
+/* Keep the camera decoding on Android: a 1px transparent video in the viewport, never display:none. */
+body[data-presentation=projector] .stage video{position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none}
+#projector{position:fixed;inset:0;z-index:10;overflow:hidden;background:#101329;color:#f5f4ff;isolation:isolate;font-variant-numeric:tabular-nums}
+#projector #projected-rings,#projected-markers{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#projector #projected-rings{stroke:none}
+#projected-rings circle{stroke:#a5aad1;stroke-width:1.25;vector-effect:non-scaling-stroke}
+#projected-rings text{text-anchor:middle;dominant-baseline:central;font-family:var(--mono);font-weight:700}
+#projected-markers .marker{background:#211b3b;color:white;border:2px solid #ffb8e4;min-width:2em;height:2em;font-size:clamp(9px,1.8vmin,20px)}
+#projected-markers .marker:last-child{background:#ffc7ec;color:#26142a;border:3px solid white;box-shadow:0 0 0 3px #3b2044;font-size:clamp(17px,4vmin,42px)}
+.projection-distance,.projection-actions,.projection-stats{position:absolute;margin:0}
+.projection-distance,.projection-stats{pointer-events:none;text-shadow:0 1px 4px #101329}
+.projection-distance{top:3vmin;left:3vmin;line-height:1.1}
+.projection-distance span,.projection-stats dt{display:block;font:600 clamp(11px,2.5vmin,28px)/1.3 var(--mono);color:#d0d2ec}
+.projection-distance strong{font-size:clamp(38px,12vmin,132px);letter-spacing:-.06em}
+.projection-distance small,.projection-stats small{font-size:.5em}
+.projection-distance small{font-size:clamp(16px,4vmin,44px)}
+.projection-actions{top:2vmin;right:2vmin;display:flex;align-items:center;gap:10px}
+.screen-button{border-color:#717693;background:#191c35;color:white;font-size:.82rem;min-width:44px;padding:8px 12px}
+#tracking-dot{width:10px;height:10px;border-radius:50%;background:#ffbb58}
+#tracking-dot.tracking{background:#67dc87}
+.projection-stats{bottom:3vmin;left:3vmin;display:flex;gap:4vmin;padding:1.5vmin 2.5vmin;background:#101329e8;border-left:2px solid #a5aad1}
+.projection-stats dd{margin:0;font-weight:700;font-size:clamp(22px,6vmin,68px);line-height:1.1}

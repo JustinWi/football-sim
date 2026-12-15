@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { defaults, homography, project, validQuad, inches, components, createDetector, createTracker, hue } from '../vision.js';
+import { defaults, homography, project, validQuad, inches, components, createDetector, createTracker, createFrameAnalyzer, scoreDistance, hue } from '../vision.js';
 
 const square = [{x:0,y:0},{x:1,y:0},{x:1,y:1},{x:0,y:1}];
 const close = (a,b) => assert.ok(Math.abs(a-b) < 1e-8, 'Expected '+a+' ≈ '+b);
@@ -50,6 +50,62 @@ test('motion, calibrated area and sampled hue select the orange ball', () => {
 function throwAt(tracker, start) {
   return [.21,.25,.30,.36,.32,.28].map((x,i) => tracker.update({x,y:.5},start+i*30)).filter(Boolean);
 }
+
+test('projector suppresses 400 ms after the latest display change and learns the settled background', () => {
+  const width = 100, height = 60;
+  const analyze = createFrameAnalyzer(width,height,{settings:defaults,corners:square,projector:true});
+  const frame = (...positions) => {
+    const pixels = new Uint8ClampedArray(width*height*4);
+    for (const x of positions) for (let y = 28; y < 32; y++) {
+      pixels.fill(250,4*(width*y+x),4*(width*y+x+4));
+    }
+    return pixels;
+  };
+  analyze(frame(),0);
+  analyze(frame(10),30);
+  assert.ok(analyze(frame(16),60).ball); // A qualified track is in flight.
+  const empty = {ball:null,hit:null,track:[]};
+  assert.deepEqual(analyze(frame(40),100,100),empty);
+  assert.deepEqual(analyze(frame(50),499,100),empty);
+  assert.deepEqual(analyze(frame(55),500,480),empty);
+  assert.deepEqual(analyze(frame(68),879,480),empty);
+  assert.deepEqual(analyze(frame(55),880,480),empty);
+  assert.deepEqual(analyze(frame(55),901,480),empty);
+  // The reversal at 990 ms is confirmed two frames later, once the area window is complete.
+  for (const [i,x] of [20,26,32,28,24].entries()) {
+    const result = analyze(frame(55,x),930+i*30,480);
+    assert.ok(result.ball);
+    if (i === 4) assert.equal(result.hit.time,990);
+    else assert.equal(result.hit,null);
+  }
+});
+
+test('five ring boundaries score in wall inches and misses score zero', () => {
+  const settings = {width:80,height:50};
+  for (const [distance,score] of [[0,10],[5,10],[5.01,7],[10,7],[15,5],[20,3],[25,1],[25.01,0],[41,0]]) {
+    assert.equal(scoreDistance(distance,settings),score);
+  }
+});
+
+test('projector tracks a visible miss beyond the calibrated image', () => {
+  const corners = square.map(({x,y}) => ({x:.25+x*.5,y:.25+y*.5}));
+  const width = 100, height = 60;
+  const analyze = createFrameAnalyzer(width,height,{settings:defaults,corners,projector:true,color:hue(255,95,20)});
+  analyze(new Uint8ClampedArray(width*height*4),0);
+  const matrix = homography(corners);
+  let hit;
+  for (const [i,x] of [5,9,13,8,4].entries()) {
+    const frame = new Uint8ClampedArray(width*height*4);
+    for (let y = 28; y < 32; y++) for (let dx = 0; dx < 4; dx++) {
+      frame.set([255,95,20,255],4*(y*width+x+dx));
+    }
+    hit = analyze(frame,30+i*30).hit ?? hit;
+  }
+  assert.ok(hit);
+  const point = project(matrix,hit);
+  assert.ok(point.x < 0);
+  assert.equal(scoreDistance(inches(point,defaults).distance,defaults),0);
+});
 test('impact uses the reversal frame, then latches through the bounce', () => {
   const tracker = createTracker();
   assert.deepEqual(throwAt(tracker,0),[{x:.36,y:.5,time:90}]);
@@ -67,7 +123,7 @@ test('sharp slowdown and disappearance use the last approach position', () => {
   for (const ending of ['slow','missing']) {
     const tracker = createTracker();
     [.1,.15,.2].forEach((x,i) => assert.equal(tracker.update({x,y:.4},i*30),null));
-    const hit = ending === 'slow' ? tracker.update({x:.201,y:.4},90) : tracker.update(null,240);
+    const hit = ending === 'slow' ? (tracker.update({x:.201,y:.4},90) ?? tracker.update({x:.202,y:.4},120)) : tracker.update(null,240);
     assert.deepEqual(hit,{x:.2,y:.4,time:60});
   }
   const stationary = createTracker();
@@ -77,4 +133,37 @@ test('sharp slowdown and disappearance use the last approach position', () => {
   brief.update({x:.2,y:.4},0);
   brief.update({x:.23,y:.4},30);
   assert.deepEqual(brief.update(null,200),{x:.23,y:.4,time:30});
+});
+
+const feed = (tracker, frames, start = 0, step = 33) =>
+  frames.map(([x,y,area],i) => tracker.update({x,y,area},start+i*step)).filter(Boolean);
+
+test('approach, reversal and gravity fall pick the reversal frame, never the fall end', () => {
+  const tracker = createTracker(0);
+  const hits = feed(tracker,[
+    [.20,.50,.0040],[.26,.49,.0036],[.32,.485,.0032],[.38,.483,.0028], // approach to the wall
+    [.35,.49,.0030],[.33,.51,.0032],[.315,.55,.0034],[.305,.61,.0036],[.30,.69,.0038],[.30,.79,.0040] // bounce and fall
+  ]);
+  assert.deepEqual(hits,[{x:.38,y:.483,time:99}]);
+  assert.equal(tracker.update(null,500),null);
+  // The fall reappears as a new downward track and bounces off the floor: still not a throw.
+  assert.deepEqual(feed(tracker,[[.30,.80,.004],[.30,.86,.0042],[.30,.92,.0044],[.30,.88,.0043],[.30,.85,.0042]],600),[]);
+  assert.equal(tracker.update(null,1000),null);
+});
+
+test('shrinking-then-growing area picks the smallest blob', () => {
+  // A sharp slowdown at .38, but the ball is smallest (at the wall) one frame later.
+  const near = createTracker();
+  const hits = feed(near,[[.20,.5,.005],[.26,.5,.004],[.32,.5,.003],[.38,.5,.0025],[.39,.5,.002],[.395,.5,.0024],[.40,.5,.003]],0,30);
+  assert.deepEqual(hits,[{x:.39,y:.5,time:120}]);
+  // No abrupt change at all: the fallback is the minimum-area frame, not the last point.
+  const steady = createTracker();
+  assert.deepEqual(feed(steady,[.1,.15,.2,.25,.3,.35,.4].map((x,i) => [x,.5,[.005,.004,.003,.002,.0025,.003,.004][i]]),0,30),[]);
+  assert.deepEqual(steady.update(null,400),{x:.25,y:.5,time:90});
+});
+test('a repeated video frame is not read as a sudden stop', () => {
+  // Polling at 60 Hz on a 30 fps camera delivers each frame twice.
+  const frames = [[.20,.50,.0040],[.26,.49,.0036],[.32,.485,.0032],[.38,.483,.0028],[.35,.49,.0030],[.33,.51,.0032],[.315,.55,.0034]];
+  const hits = feed(createTracker(0),frames.flatMap(f => [f,f]),0,16.5);
+  assert.deepEqual(hits,[{x:.38,y:.483,time:99}]);
 });

@@ -1,11 +1,11 @@
-import { defaults, homography, hue, inches, project, validQuad } from './vision.js';
+import { defaults, homography, hue, inches, project, ringScores, scoreDistance, targetRadius, validQuad } from './vision.js';
 
 const $ = id => document.getElementById(id);
 const video = $('video'), stage = $('stage'), overlay = $('overlay'), source = $('source');
 const cornerNames = ['Top left', 'Top right', 'Bottom right', 'Bottom left'];
 const pages = {
   camera: ['Camera setup', 'Connect your camera and frame the entire target area.'],
-  calibrate: ['Calibrate target', 'Tap the four target corners in the camera feed.'],
+  calibrate: ['Calibrate target', 'For a mirrored screen, tap the four corners of the projected image in the camera feed.'],
   play: ['Play session', 'Throw at the target and see where each ball lands.']
 };
 const fields = {
@@ -41,8 +41,10 @@ let view = 'camera', stream = null, cameraId = '', requestId = 0, busy = false;
 let corners = [], matrix = null, savedAspect = 0, sessionCalibration = null, sampling = false, dragging = null;
 let color = read('color', null);
 if (!Number.isFinite(color) || color < 0 || color >= 360) color = null;
-let hits = [], hitCount = 0, lastImpact = null, result = null;
+let hits = [], hitCount = 0, totalScore = 0, totalDistance = 0, lastImpact = null, impactTrack = null, result = null;
+let presentation = '', displayChangedAt = null, frameTimeout = null;
 let worker = null, generation = 0, pending = false, frameId = null, lastVideoTime = -1;
+let useVideoCallback = false;
 let lock = null, lockEpoch = 0;
 const sampleCanvas = document.createElement('canvas');
 const sampleContext = sampleCanvas.getContext('2d',{willReadFrequently:true});
@@ -61,6 +63,9 @@ function render() {
     else button.removeAttribute('aria-current');
   }
   const live = isLive(), play = view === 'play', cal = view === 'calibrate';
+  $('open-projector').hidden = !play;
+  $('setup-projection').hidden = !live || !!matrix || busy;
+  $('project-corners').textContent = presentation === 'corners' ? 'Hide corner markers' : 'Project corner markers';
   $('cal-state').textContent = !live ? 'Camera required' : matrix ? 'Target configured' : 'Set target corners';
   $('camera-controls').hidden = view !== 'camera';
   $('target-info').hidden = play;
@@ -75,6 +80,7 @@ function render() {
   $('feed-label').textContent = live ? 'Camera connected' : busy ? 'Connecting camera' : 'Waiting for camera';
   $('resolution').textContent = live ? video.videoWidth+' × '+video.videoHeight+' PX' : '— × — PX';
   stage.style.aspectRatio = live ? String(aspect()) : '';
+  stage.style.setProperty('--camera-aspect', live ? aspect() : 1.55);
   stage.classList.toggle('interactive', live && (cal || sampling));
   $('enable').disabled = busy;
   $('enable').lastChild.textContent = busy ? 'Connecting…' : 'Enable camera';
@@ -88,8 +94,10 @@ function render() {
   mini.style.aspectRatio = settings.width+'/'+settings.height;
   mini.style.width = Math.min(71,55*settings.width/settings.height)+'px';
   $('map').style.aspectRatio = settings.width+'/'+settings.height;
+  $('map').style.setProperty('--map-aspect',settings.width/settings.height);
   $('map').style.maxWidth = 'min(100%, '+(55*settings.width/settings.height)+'vh)';
-  const guide = corners.length < 4 ? 'Tap the '+cornerNames[corners.length].toLowerCase()+' corner.' : 'Drag a corner to adjust its position.';
+  const target = presentation === 'corners' ? ' of the projected image' : '';
+  const guide = corners.length < 4 ? 'Tap the '+cornerNames[corners.length].toLowerCase()+' corner'+target+'.' : 'Drag a corner to adjust its position.';
   $('cal-guide').textContent = live ? guide : 'Enable the camera to set your target corners.';
   $('stage-guide').textContent = sampling ? 'Tap the colored surface of the ball.' : guide;
   $('stage-guide').hidden = !live || (!cal && !sampling);
@@ -118,6 +126,78 @@ $('play-action').onclick = () => {
   render();
 };
 
+function markDisplayChange() {
+  if (presentation === 'projector') displayChangedAt = performance.now();
+}
+function setFrameStatus(active) {
+  const dot = $('tracking-dot');
+  if (dot.classList.contains('tracking') === active) return;
+  dot.classList.toggle('tracking',active);
+  dot.setAttribute('aria-label',active ? 'Tracking' : 'No tracking frames');
+  markDisplayChange();
+}
+function setPresentation(mode) {
+  presentation = mode;
+  document.body.dataset.presentation = mode;
+  $('projector').hidden = mode !== 'projector';
+  $('corner-lights').hidden = mode !== 'corners';
+  for (const element of document.querySelectorAll('main,.rail')) element.inert = mode === 'projector';
+  $('expand-projector').hidden = !!document.fullscreenElement || !document.fullscreenEnabled;
+  markDisplayChange();
+}
+async function expandPresentation() {
+  if (!document.fullscreenElement && document.fullscreenEnabled) {
+    try { await document.documentElement.requestFullscreen(); }
+    catch { /* The viewport target also works when fullscreen is unavailable. */ }
+  }
+  if (!presentation) {
+    if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
+    return;
+  }
+  try { await screen.orientation?.lock?.('landscape'); } catch { /* Rotate manually if needed. */ }
+}
+function enterProjector(expand = true) {
+  stopTracking();
+  setPresentation('projector');
+  if (expand) expandPresentation();
+  view = 'play';
+  render(); drawRings(); renderProjection();
+  $('exit-projector').focus({preventScroll:true});
+  if (isLive()) startTracking();
+  else if (!busy) connect();
+  if (!worker) wake();
+}
+function exitPresentation() {
+  const wasProjector = presentation === 'projector';
+  setPresentation('');
+  if (wasProjector) stopTracking();
+  try { screen.orientation?.unlock?.(); } catch { /* Optional platform API. */ }
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  if (wasProjector) startTracking();
+  render();
+  $(wasProjector ? 'open-projector' : 'project-corners').focus({preventScroll:true});
+}
+$('open-projector').onclick = () => enterProjector();
+$('projector').onclick = event => {
+  if (event.target.closest('#setup-projection')) {
+    setPresentation('corners'); expandPresentation(); goto('calibrate');
+  } else if (event.target.closest('#expand-projector')) expandPresentation();
+  else exitPresentation();
+};
+$('project-corners').onclick = () => {
+  if (presentation === 'corners') return exitPresentation();
+  setPresentation('corners'); expandPresentation(); render();
+};
+document.addEventListener('fullscreenchange',() => {
+  if (presentation && !document.fullscreenElement) exitPresentation();
+  $('expand-projector').hidden = !!document.fullscreenElement || !document.fullscreenEnabled;
+  markDisplayChange();
+});
+document.addEventListener('keydown',event => {
+  if (presentation && event.key === 'Escape') exitPresentation();
+});
+window.addEventListener('resize',markDisplayChange);
+
 async function listCameras(selected = cameraId) {
   const devices = await navigator.mediaDevices?.enumerateDevices();
   if (!devices) return;
@@ -137,7 +217,7 @@ function loadCalibration() {
   } else { corners = []; matrix = null; savedAspect = 0; }
 }
 function clearHits() {
-  hits = []; hitCount = 0; lastImpact = null; renderHits();
+  hits = []; hitCount = 0; totalScore = 0; totalDistance = 0; lastImpact = null; impactTrack = null; renderHits();
 }
 function disconnect() {
   stopTracking();
@@ -238,10 +318,12 @@ $('save-cal').onclick = () => {
   if (cameraId) write(calibrationKey(),sessionCalibration);
   clearHits();
   view = 'play'; announce(cameraId ? 'Calibration saved.' : 'Calibration applies to this camera session.');
+  if (presentation === 'corners') return enterProjector();
   startTracking(); render();
 };
 
 function drawOverlay() {
+  if (presentation === 'projector') return;
   const w = overlay.clientWidth, h = overlay.clientHeight;
   if (!w || !h || !isLive()) { overlay.replaceChildren(); return; }
   overlay.setAttribute('viewBox','0 0 '+w+' '+h);
@@ -266,6 +348,12 @@ function drawOverlay() {
       const [x,y,bw,bh] = result.ball.box;
       shape('rect',{x:x*w,y:y*h,width:bw*w,height:bh*h,fill:'none',stroke:'#81deff','stroke-width':2});
     }
+    if (impactTrack) {
+      shape('polyline',{points:points(impactTrack.points),fill:'none',stroke:'#ffe27a','stroke-width':1.5,'stroke-dasharray':'4 3'});
+      for (const p of impactTrack.points) shape('circle',{cx:p.x*w,cy:p.y*h,r:2.5,fill:'#ffe27a'});
+      const {x,y} = impactTrack.hit;
+      shape('circle',{cx:x*w,cy:y*h,r:11,fill:'none',stroke:'#ff5fa2','stroke-width':3});
+    }
     if (lastImpact) shape('circle',{cx:lastImpact.x*w,cy:lastImpact.y*h,r:7,fill:'#ff9d63',stroke:'white'});
   }
   overlay.replaceChildren(...nodes);
@@ -273,67 +361,114 @@ function drawOverlay() {
 new ResizeObserver(drawOverlay).observe(stage);
 $('debug').onchange = drawOverlay;
 
+function drawRings() {
+  const svg = $('projected-rings'), radius = targetRadius(settings);
+  svg.setAttribute('viewBox',[-settings.width/2,-settings.height/2,settings.width,settings.height].join(' '));
+  svg.replaceChildren();
+  const fills = ['#bccbff','#796ee2','#5753a7','#393c7c','#272d57'];
+  for (let i = ringScores.length - 1; i >= 0; i--) {
+    const circle = document.createElementNS(svg.namespaceURI,'circle');
+    circle.setAttribute('r',radius*(i+1)/ringScores.length);
+    circle.setAttribute('fill',fills[i]);
+    svg.append(circle);
+    const label = document.createElementNS(svg.namespaceURI,'text');
+    label.setAttribute('x',i ? radius*(i+0.5)/ringScores.length : 0);
+    label.setAttribute('font-size',radius*0.085);
+    label.setAttribute('fill',i ? '#e5e7ff' : '#24264a');
+    label.textContent = ringScores[i];
+    svg.append(label);
+  }
+}
+function drawMarkers(container) {
+  // Pin off-screen misses to the nearest edge; retain the measured distance.
+  const percent = n => Math.min(100,Math.max(0,n*100))+'%';
+  container.replaceChildren(...hits.map(hit => {
+    const mark = document.createElement('span');
+    mark.className = 'marker'; mark.textContent = hit.id;
+    mark.style.left = percent(hit.point.x); mark.style.top = percent(hit.point.y);
+    return mark;
+  }));
+}
+function renderProjection() {
+  const newest = hits.at(-1);
+  drawMarkers($('projected-markers'));
+  $('projected-distance').textContent = newest ? newest.distance.toFixed(1) : '—';
+  $('projected-points').textContent = newest ? (newest.score ? '+'+newest.score+(newest.score === 1 ? ' point' : ' points') : 'Miss · 0 points') : '';
+  $('projected-score').textContent = totalScore;
+  $('projected-throws').textContent = hitCount;
+  $('projected-average').textContent = hitCount ? (totalDistance/hitCount).toFixed(1) : '—';
+  markDisplayChange();
+}
 function renderHits() {
   const newest = hits.at(-1);
   const signed = n => (n > 0 ? '+' : '')+n.toFixed(1);
   $('latest').textContent = newest ? 'Hit '+newest.id+' · X '+signed(newest.x)+' in · Y '+signed(newest.y)+' in · '+newest.distance.toFixed(1)+' in from center' : 'Waiting for the first hit';
-  $('markers').replaceChildren(...hits.map(hit => {
-    const mark = document.createElement('span');
-    mark.className = 'marker'; mark.textContent = hit.id;
-    mark.style.left = hit.point.x*100+'%'; mark.style.top = hit.point.y*100+'%';
-    return mark;
-  }));
+  drawMarkers($('markers'));
+  if (presentation === 'projector') renderProjection();
   $('hit-list').innerHTML = hits.length ? '<table><thead><tr><th>Hit</th><th>X (in)</th><th>Y (in)</th><th>Dist (in)</th></tr></thead><tbody>'+
     [...hits].reverse().map(h => '<tr><td>'+h.id+'</td><td>'+signed(h.x)+'</td><td>'+signed(h.y)+'</td><td>'+h.distance.toFixed(1)+'</td></tr>').join('')+'</tbody></table>' : 'No hits yet';
 }
 function recordHit(cameraPoint) {
   const point = project(matrix,cameraPoint);
-  if (point.x < 0 || point.x > 1 || point.y < 0 || point.y > 1) return;
-  lastImpact = cameraPoint; hits.push({point,...inches(point,settings),id:++hitCount});
+  if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return;
+  if (presentation !== 'projector' && (point.x < 0 || point.x > 1 || point.y < 0 || point.y > 1)) return;
+  const measurement = inches(point,settings), score = scoreDistance(measurement.distance,settings);
+  lastImpact = cameraPoint; hits.push({point,...measurement,score,id:++hitCount});
+  totalScore += score; totalDistance += measurement.distance;
   if (hits.length > 10) hits.shift();
   renderHits();
-  $('map').classList.remove('map-flash'); void $('map').offsetWidth; $('map').classList.add('map-flash');
+  if (presentation !== 'projector') {
+    $('map').classList.remove('map-flash'); void $('map').offsetWidth; $('map').classList.add('map-flash');
+  }
   announce($('latest').textContent);
 }
 
 async function wake() {
+  if ((!worker && presentation !== 'projector') || document.hidden || !navigator.wakeLock || lock) return;
   const epoch = ++lockEpoch;
-  if (!worker || document.hidden || !navigator.wakeLock || lock) return;
   try {
     const handle = await navigator.wakeLock.request('screen');
-    if (epoch !== lockEpoch || !worker) { await handle.release(); return; }
+    if (epoch !== lockEpoch) { await handle.release(); return; }
     lock = handle;
     handle.addEventListener('release',() => { if (lock === handle) lock = null; });
   } catch { /* Power saving and browser policy may deny the lock. */ }
 }
 function stopTracking() {
-  generation++; pending = false; lockEpoch++;
+  generation++; pending = false;
   if (frameId !== null) {
-    if (video.cancelVideoFrameCallback) video.cancelVideoFrameCallback(frameId);
+    if (useVideoCallback) video.cancelVideoFrameCallback(frameId);
     else cancelAnimationFrame(frameId);
     frameId = null;
   }
   worker?.terminate(); worker = null; result = null;
-  lock?.release().catch(() => {}); lock = null;
+  clearTimeout(frameTimeout); setFrameStatus(false);
+  if (presentation !== 'projector') { lockEpoch++; lock?.release().catch(() => {}); lock = null; }
 }
 function trackingError(message) {
   stopTracking(); render(); announce('Tracking paused. '+message);
 }
 function schedule() {
   if (!worker || frameId !== null || document.hidden) return;
-  frameId = video.requestVideoFrameCallback ? video.requestVideoFrameCallback(processFrame) : requestAnimationFrame(processFrame);
+  frameId = useVideoCallback ? video.requestVideoFrameCallback(processFrame) : requestAnimationFrame(processFrame);
 }
 function processFrame(now, metadata) {
   frameId = null;
   if (!worker || document.hidden) return;
   // Live streams do not guarantee an advancing mediaTime, so key frames by count and time them by the clock (ms).
-  const frameKey = metadata ? metadata.presentedFrames : video.currentTime;
-  if (!pending && video.readyState >= 2 && frameKey !== lastVideoTime) {
+  // Either counter may stall for a hidden MediaStream video, so a change in either is a new frame.
+  const decodedFrames = presentation === 'projector' ? video.getVideoPlaybackQuality?.().totalVideoFrames+':'+video.currentTime : null;
+  const frameKey = metadata?.presentedFrames ?? decodedFrames ?? video.currentTime;
+  if (!pending && video.readyState >= 2 && !stream.getVideoTracks()[0]?.muted && frameKey !== lastVideoTime) {
     lastVideoTime = frameKey;
+    if (presentation === 'projector') {
+      setFrameStatus(true);
+      clearTimeout(frameTimeout);
+      frameTimeout = setTimeout(() => setFrameStatus(false),1000);
+    }
     const time = now;
     const scale = Math.min(320/video.videoWidth,320/video.videoHeight,1);
     const width = Math.max(1,Math.round(video.videoWidth*scale)), height = Math.max(1,Math.round(video.videoHeight*scale));
-    const message = {width,height,time,generation};
+    const message = {width,height,time,generation,displayChangedAt};
     try {
       if (typeof VideoFrame !== 'undefined' && typeof OffscreenCanvas !== 'undefined') {
         message.frame = new VideoFrame(video,{timestamp:Math.round(time*1000)});
@@ -353,6 +488,10 @@ function processFrame(now, metadata) {
 }
 function startTracking() {
   if (!isLive() || !matrix || view !== 'play' || worker) return;
+  const projector = presentation === 'projector';
+  // A covered video need not present frames to the compositor. Poll decoded frames while projecting.
+  useVideoCallback = !projector && !!video.requestVideoFrameCallback;
+  displayChangedAt = projector ? performance.now() : null;
   lastVideoTime = -1;
   try {
     worker = new Worker(new URL('./vision.js',import.meta.url),{type:'module'});
@@ -361,16 +500,21 @@ function startTracking() {
       if (data.generation !== generation || !worker) return;
       pending = false;
       if (data.error) return trackingError(data.error);
+      if (data.displayChangedAt !== displayChangedAt) return;
       result = data;
+      // Keep the hit's whole track (approach, bounce and fall) for the debug view.
+      if (data.hit) impactTrack = {hit:data.hit,points:data.track};
+      else if (impactTrack && data.track.some(p => p.time === impactTrack.hit.time)) impactTrack.points = data.track;
       if (data.hit) recordHit(data.hit);
-      if ($('debug').checked) drawOverlay();
+      if (!projector && $('debug').checked) drawOverlay();
     };
-    worker.postMessage({config:{settings,corners,color}});
+    worker.postMessage({config:{settings,corners,color,projector}});
     wake(); schedule();
   } catch (error) { trackingError(error.message); }
 }
 document.addEventListener('visibilitychange',() => {
   if (!document.hidden && worker) { stopTracking(); startTracking(); render(); }
+  else if (!document.hidden && presentation === 'projector') wake();
 });
 window.addEventListener('pagehide',() => { requestId++; busy = false; disconnect(); render(); });
 
@@ -404,3 +548,4 @@ $('settings-form').onsubmit = event => {
   render(); announce('Settings saved.');
 };
 renderHits(); render();
+if (new URLSearchParams(location.search).get('mode') === 'projector') enterProjector(false);
