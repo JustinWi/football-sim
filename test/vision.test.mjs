@@ -1,9 +1,111 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { defaults, homography, project, validQuad, inches, components, createDetector, createTracker, createFrameAnalyzer, scoreDistance, hue } from '../vision.js';
+import { defaults, homography, project, validQuad, inches, components, createDetector, createTracker, createFrameAnalyzer, scoreDistance, hue,
+  calibrateCamera, estimateSpeed } from '../vision.js';
 
 const square = [{x:0,y:0},{x:1,y:0},{x:1,y:1},{x:0,y:1}];
 const close = (a,b) => assert.ok(Math.abs(a-b) < 1e-8, 'Expected '+a+' ≈ '+b);
+
+test('one tilted metric rectangle recovers focal length and the wall plane', () => {
+  const f = 890, width = 1280, height = 720;
+  for (const [yaw,pitch] of [[.4,.25],[.4,0],[0,-.3],[0,0]]) {
+    // Independently rotate a physical wall about X, then Y, and translate it in front of the lens.
+    const wall = square.map(p => {
+      const x = (p.x-.5)*defaults.width, y = (p.y-.5)*defaults.height;
+      return {x:x*Math.cos(yaw)+y*Math.sin(pitch)*Math.sin(yaw)+6,y:y*Math.cos(pitch)-3,
+        z:150-x*Math.sin(yaw)+y*Math.sin(pitch)*Math.cos(yaw)};
+    });
+    const corners = wall.map(p => ({x:.5+f*p.x/(p.z*width),y:.5+f*p.y/(p.z*height)}));
+    const camera = calibrateCamera(corners,defaults,width,height);
+    if (!yaw && !pitch) { assert.equal(camera,null); continue; }
+    assert.ok(Math.abs(camera.focalPx/f-1) < .03);
+    const {normal,offset} = camera.wallPlane;
+    assert.ok(offset > 0);
+    for (const p of wall) close(normal.x*p.x+normal.y*p.y+normal.z*p.z,offset);
+  }
+});
+
+test('synthetic round and streaked balls recover XYZ at the downsampled frame scale', () => {
+  const w = 240, h = 180, camera = {focalPx:800,imageWidth:w*4,imageHeight:h*4};
+  for (const [ballType,diameter] of [['football',6.7],['baseball',2.9],['softball',3.8],['foam',4.3]]) {
+    const detect = createDetector(w,h,square,{...defaults,ballType,foamDiameter:4.3},null,false,camera);
+    const frame = new Uint8ClampedArray(w*h*4);
+    detect(frame);
+    const streak = ballType === 'football', depth = 80;
+    const minor = (camera.focalPx/4)*diameter/depth, major = minor*(streak ? 3 : 1);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const a = (x-150+y-65)/Math.SQRT2, b = (y-65-x+150)/Math.SQRT2;
+      if ((2*a/major)**2+(2*b/minor)**2 <= 1) frame.fill(240,4*(y*w+x),4*(y*w+x+1));
+    }
+    const candidates = [], ball = detect(frame,{x:.4,y:.2},false,candidates);
+    if (streak) assert.notEqual(ball.x,ball.centroid.x);
+    assert.deepEqual(candidates[0].position3D,ball.position3D);
+    const p = ball.position3D;
+    assert.ok(Math.abs(p.z/depth-1) < .06);
+    close(p.x/p.z,(150.5-w/2)/200); close(p.y/p.z,(65.5-h/2)/200);
+  }
+});
+
+test('3D fit recovers a known mph from irregular incoming frames and excludes impact and bounce', () => {
+  const camera = {wallPlane:{normal:{x:0,y:0,z:1},offset:150}};
+  const mph = 45, step = mph*63360/3600000;
+  const impactTime = 102/(.8*step);
+  const track = [0,15,49,78,impactTime,impactTime+30].map(time => ({time,position3D:{x:.36*step*time,y:.48*step*time,z:48+.8*step*time}}));
+  for (const p of track.slice(4)) p.position3D.z = -200;
+  const speed = estimateSpeed(track,impactTime,camera,8.5);
+  assert.equal(speed.incomingFrames,4);
+  assert.equal(speed.method,'3D track');
+  assert.equal(speed.confidence,'good');
+  assert.ok(Math.abs(speed.mph/mph-1) < .05);
+  close(speed.relativeResidual,0);
+  close(speed.flightLowerBoundMph,.8*mph);
+});
+
+test('flight lower bound requires the start of the lane and takes precedence over a noisy fit', () => {
+  const camera = {wallPlane:{normal:{x:.6,y:0,z:.8},offset:150}};
+  const track = [60,90,65,110].map((z,i) => ({time:i*25,position3D:{x:0,y:0,z}}));
+  for (const points of [track,track.slice(0,2)]) {
+    const speed = estimateSpeed(points,125,camera,8.5);
+    assert.equal(speed.method,'time of flight');
+    assert.equal(speed.confidence,'rough');
+    close(speed.mph,8.5*12/125*3600000/63360);
+    assert.equal(speed.trackMph === null,points.length === 2);
+  }
+  assert.equal(estimateSpeed(track.slice(1,3),125,camera,8.5).mph,null);
+  assert.equal(estimateSpeed(track,125,camera,8.5,-25).flightLowerBoundMph,null);
+});
+
+test('fewer than two frames strictly before impact need more fps even with a long bounce track', () => {
+  for (const impact of [0,20]) {
+    const track = [0,20,40,60].map(time => ({time,position3D:{x:time,y:0,z:100}}));
+    const speed = estimateSpeed(track,impact,null,8.5);
+    assert.equal(speed.mph,null);
+    assert.equal(speed.confidence,'none');
+    assert.equal(speed.reason,'need more fps');
+  }
+});
+
+test('frame analyzer attaches the fitted speed and timestamped 3D track to the detected hit', () => {
+  const w = 200, h = 100;
+  const camera = {focalPx:200,imageWidth:w,imageHeight:h,wallPlane:{normal:{x:0,y:0,z:1},offset:140}};
+  const analyze = createFrameAnalyzer(w,h,{settings:defaults,corners:square,camera});
+  analyze(new Uint8ClampedArray(w*h*4),0);
+  let hit;
+  for (const [i,cx] of [50,60,70,80,75,70].entries()) {
+    const frame = new Uint8ClampedArray(w*h*4);
+    for (let y = 45; y <= 55; y++) for (let x = cx-5; x <= cx+5; x++) {
+      if ((x-cx)**2+(y-50)**2 <= 25) frame.fill(255,4*(y*w+x),4*(y*w+x+1));
+    }
+    const result = analyze(frame,30*(i+1));
+    if (result.hit) hit = result;
+  }
+  assert.equal(hit.hit.time,120);
+  assert.equal(hit.hitTrack.length,6);
+  assert.equal(hit.speed.incomingFrames,3);
+  assert.equal(hit.speed.confidence,'good');
+  const [first,second] = hit.hitTrack;
+  close(hit.speed.mph,(second.position3D.x-first.position3D.x)/(second.time-first.time)*3600000/63360);
+});
 
 test('perspective calibration maps corners and the intersection of diagonals', () => {
   const corners = [{x:10,y:10},{x:110,y:10},{x:90,y:70},{x:30,y:70}];

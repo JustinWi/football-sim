@@ -2,8 +2,11 @@
 export const defaults = Object.freeze({
   width: 80, height: 51, threshold: 32, backgroundRate: 0.035,
   minArea: 0.0003, maxArea: 0.055, minElongation: 1, maxElongation: 4,
-  hueTolerance: 24, cooldown: 1.5
+  hueTolerance: 24, cooldown: 1.5, ballType: 'football', foamDiameter: 3, throwDistance: 8.5
 });
+
+// The football's minor axis measures its 6.7 inch diameter in any orientation.
+export const ballDiameters = {football:6.7, baseball:2.9, softball:3.8};
 
 export function project(matrix, { x, y }) {
   const w = matrix[6] * x + matrix[7] * y + 1;
@@ -11,8 +14,7 @@ export function project(matrix, { x, y }) {
     y: (matrix[3] * x + matrix[4] * y + matrix[5]) / w };
 }
 
-export function homography(corners) {
-  const target = [[0, 0], [1, 0], [1, 1], [0, 1]];
+export function homography(corners, target = [[0, 0], [1, 0], [1, 1], [0, 1]]) {
   if (corners.length !== 4) throw new Error('Set all four corners.');
   const rows = [];
   corners.forEach(({ x, y }, i) => {
@@ -36,6 +38,86 @@ export function homography(corners) {
     }
   }
   return rows.map(row => row[8]);
+}
+
+// Map wall inches to pixels relative to the principal point. The first two
+// columns of K^-1 H must be orthogonal and have the same length.
+export function calibrateCamera(corners, settings, imageWidth, imageHeight) {
+  const w = settings.width, h = settings.height;
+  const wall = [{x:0,y:0},{x:w,y:0},{x:w,y:h},{x:0,y:h}];
+  const pixels = corners.map(p => [(p.x-.5)*imageWidth,(p.y-.5)*imageHeight]);
+  const [ax,bx,tx,ay,by,ty,az,bz] = homography(wall,pixels);
+  // A nearly front-on rectangle supplies too little perspective to determine f.
+  if (Math.hypot(az*w,bz*h) < .01) return null;
+  const dot = 2*az*bz, difference = az*az-bz*bz;
+  const focalPx = Math.sqrt(-(dot*2*(ax*bx+ay*by) + difference*(ax*ax+ay*ay-bx*bx-by*by)) /
+    (dot*dot+difference*difference));
+  if (!Number.isFinite(focalPx) || focalPx <= 0) return null;
+  const ux = ax/focalPx, uy = ay/focalPx, vx = bx/focalPx, vy = by/focalPx;
+  const uLength = Math.hypot(ux,uy,az), vLength = Math.hypot(vx,vy,bz);
+  if (Math.abs(ux*vx+uy*vy+az*bz) > .1*uLength*vLength ||
+      Math.abs(uLength-vLength) > .1*Math.max(uLength,vLength)) return null;
+  const nx = uy*bz-az*vy, ny = az*vx-ux*bz, nz = ux*vy-uy*vx;
+  const length = Math.hypot(nx,ny,nz);
+  const normal = {x:nx/length,y:ny/length,z:nz/length};
+  const offset = (normal.x*tx/focalPx + normal.y*ty/focalPx + normal.z)*2/(uLength+vLength);
+  return {focalPx,imageWidth,imageHeight,wallWidth:w,wallHeight:h,wallPlane:{normal,offset}};
+}
+
+// Camera coordinates in inches: X right, Y down, Z along the optical axis.
+export function ballPosition(centroid, minorAxisPx, diameter, frameWidth, camera) {
+  if (!camera || !(minorAxisPx > 0 && diameter > 0)) return null;
+  const {focalPx,imageWidth,imageHeight} = camera;
+  const z = focalPx*(frameWidth/imageWidth)*diameter/minorAxisPx;
+  return {x:(centroid.x-.5)*imageWidth*z/focalPx,y:(centroid.y-.5)*imageHeight*z/focalPx,z};
+}
+
+const inchesPerMsToMph = 3600000/63360;
+export function estimateSpeed(track, impactTime, camera, throwDistance, firstSeenTime = track[0]?.time) {
+  const incoming = track.filter(p => p.time < impactTime);
+  const result = {incomingFrames:incoming.length,trackMph:null,relativeResidual:null,flightLowerBoundMph:null,
+    mph:null,method:null,confidence:'none',reason:null};
+  if (incoming.length < 2) return {...result,reason:'need more fps'};
+  const first = incoming[0];
+  if (camera && first.position3D && first.time === firstSeenTime) {
+    const {normal,offset} = camera.wallPlane, p = first.position3D;
+    const toWall = offset - (normal.x*p.x+normal.y*p.y+normal.z*p.z);
+    const lane = throwDistance*12;
+    // Accept the release plane and the 10% band behind it. Starting the
+    // clock inside the lane would make full distance / elapsed too fast.
+    if (toWall >= lane-1e-8 && toWall <= 1.1*lane) {
+      result.flightLowerBoundMph = lane/(impactTime-first.time)*inchesPerMsToMph;
+    }
+  }
+  const points = incoming.filter(p => p.position3D);
+  if (points.length >= 3) {
+    const meanTime = points.reduce((sum,p) => sum+p.time,0)/points.length;
+    const timeVariance = points.reduce((sum,p) => sum+(p.time-meanTime)**2,0);
+    if (timeVariance > 0) {
+      let squaredSpeed = 0, squaredError = 0;
+      for (const axis of ['x','y','z']) {
+        const mean = points.reduce((sum,p) => sum+p.position3D[axis],0)/points.length;
+        const velocity = points.reduce((sum,p) => sum+(p.time-meanTime)*(p.position3D[axis]-mean),0)/timeVariance;
+        squaredSpeed += velocity*velocity;
+        for (const p of points) squaredError += (p.position3D[axis]-mean-velocity*(p.time-meanTime))**2;
+      }
+      if (squaredSpeed > 0) {
+        result.trackMph = Math.sqrt(squaredSpeed)*inchesPerMsToMph;
+        // RMS spatial error relative to the RMS motion explained by the fit.
+        result.relativeResidual = Math.sqrt(squaredError/(squaredSpeed*timeVariance));
+      }
+    }
+  }
+  if (result.trackMph !== null && result.relativeResidual <= .1) {
+    return {...result,mph:result.trackMph,method:'3D track',confidence:'good'};
+  }
+  if (result.flightLowerBoundMph !== null) {
+    return {...result,mph:result.flightLowerBoundMph,method:'time of flight',confidence:'rough'};
+  }
+  if (result.trackMph !== null && result.relativeResidual <= .5) {
+    return {...result,mph:result.trackMph,method:'3D track',confidence:'rough'};
+  }
+  return {...result,reason:camera ? 'unavailable' : 'check calibration'};
 }
 
 export function validQuad(points) {
@@ -91,6 +173,8 @@ export function components(mask, width, height, queue = new Int32Array(mask.leng
     const spread = Math.hypot(a-b, 2*c);
     const blob = { x, y, area: n, left, right, top, bottom,
       angle: 0.5*Math.atan2(2*c,a-b),
+      // A filled ellipse has minor-axis variance diameter² / 16.
+      minorAxisPx: 4*Math.sqrt(Math.max(0,(a+b-spread)/2)+1/12),
       elongation: Math.sqrt((a+b+spread+1/6)/(a+b-spread+1/6)) };
     if (visit) visit(blob,queue,region);
     else blobs.push(blob);
@@ -98,7 +182,8 @@ export function components(mask, width, height, queue = new Int32Array(mask.leng
   return blobs;
 }
 
-export function createDetector(width, height, corners, settings = defaults, color = null, includeOutside = false) {
+export function createDetector(width, height, corners, settings = defaults, color = null, includeOutside = false, camera = null) {
+  const diameter = settings.ballType === 'foam' ? settings.foamDiameter : ballDiameters[settings.ballType];
   const n = width*height, bg = new Float32Array(3*n);
   const mask = new Uint8Array(n), queue = new Int32Array(n), inside = new Uint8Array(n);
   const hueAffinity = color === null ? null : new Float32Array(n);
@@ -148,14 +233,16 @@ export function createDetector(width, height, corners, settings = defaults, colo
       const reason = region % 2 === 0 ? 'outside target' : area < settings.minArea ? 'too small' :
         area > settings.maxArea ? 'too large' : blob.elongation < settings.minElongation ||
         blob.elongation > settings.maxElongation+.00001 ? 'shape' : region > 2 ? 'hue' : null;
-      candidates.push({centroid,areaPixels:blob.area,area,box,hueScore,accepted:!reason,reason});
+      const minorAxisPx = blob.minorAxisPx;
+      const position3D = reason ? null : ballPosition(centroid,minorAxisPx,diameter,width,camera);
+      candidates.push({centroid,areaPixels:blob.area,area,box,hueScore,accepted:!reason,reason,minorAxisPx,position3D});
       if (reason) return;
       const prior = previous?.centroid ?? previous;
       const dx = prior ? centroid.x-prior.x : 0, dy = prior ? centroid.y-prior.y : 0;
       const score = prior ? Math.sqrt(area)/(.025 + Math.hypot(dx,dy)) : area;
       if (score > bestScore) {
         bestScore = score;
-        best = {...centroid,centroid,area,box};
+        best = {...centroid,centroid,area,box,minorAxisPx,position3D};
         if (streak) {
           const end = along => ({x:centroid.x+along*ax/width,y:centroid.y+along*ay/height});
           best.ends = [end(lo),end(hi)];
@@ -174,7 +261,7 @@ export function createDetector(width, height, corners, settings = defaults, colo
 const turnCos = 0.5, speedDrop = 0.5, areaWindow = 2, fallWindow = 1000;
 export function createTracker(cooldown = defaults.cooldown, wallMatrix = [1,0,0,0,1,0,0,0]) {
   let track = [], lastHit = -Infinity, latched = false, qualified = false, candidate = null;
-  let hitTrack = [], firstEnds, firstTime, previousFrameTime, firstInterval;
+  let hitTrack = [], hitFirstTime, firstEnds, firstTime, previousFrameTime, firstInterval;
   const sized = p => Number.isFinite(p.area);
   // Smallest area in [from, to]; ties go to the frame closest to `near`. Without areas, `near` wins.
   function smallest(from, to, near) {
@@ -191,6 +278,7 @@ export function createTracker(cooldown = defaults.cooldown, wallMatrix = [1,0,0,
     if (time-lastHit < cooldown*1000) return null;
     lastHit = time;
     hitTrack = track.slice();
+    hitFirstTime = firstTime;
     return { x: point.x, y: point.y, time: point.time };
   }
   function outbound() {
@@ -224,6 +312,7 @@ export function createTracker(cooldown = defaults.cooldown, wallMatrix = [1,0,0,
   return {
     get track() { return track; },
     get hitTrack() { return hitTrack; },
+    get hitFirstTime() { return hitFirstTime; },
     resetTrack() { track = []; latched = false; qualified = false; candidate = null; },
     update(point, time) {
       const interval = time-previousFrameTime;
@@ -240,6 +329,7 @@ export function createTracker(cooldown = defaults.cooldown, wallMatrix = [1,0,0,
       const previous = track.at(-1);
       if (previous && point.x === previous.x && point.y === previous.y && (point.area ?? null) === previous.area) return hit;
       const current = { x: point.x, y: point.y, time, area: Number.isFinite(point.area) ? point.area : null };
+      if (point.position3D) current.position3D = point.position3D;
       if (point.ends) current.centroid = point.centroid;
       if (!track.length) {
         firstEnds = point.ends; firstTime = time;
@@ -284,7 +374,7 @@ export function createTracker(cooldown = defaults.cooldown, wallMatrix = [1,0,0,
 }
 
 export function createFrameAnalyzer(width, height, config) {
-  const detect = createDetector(width, height, config.corners, config.settings, config.color, config.projector);
+  const detect = createDetector(width, height, config.corners, config.settings, config.color, config.projector, config.camera);
   const tracker = createTracker(config.settings.cooldown,homography(config.corners));
   let backgroundChange = null;
   return (rgba, time, displayChangedAt = null) => {
@@ -302,7 +392,8 @@ export function createFrameAnalyzer(width, height, config) {
     const previous = tracker.track.at(-1);
     const ball = detect(rgba, previous && time-previous.time <= 150 ? previous : null,reset,candidates);
     const hit = tracker.update(ball, time);
-    return {ball, hit, track:tracker.track, candidates,...(hit && {hitTrack:tracker.hitTrack})};
+    return {ball, hit, track:tracker.track, candidates,...(hit && {hitTrack:tracker.hitTrack,
+      speed:estimateSpeed(tracker.hitTrack,hit.time,config.camera,config.settings.throwDistance,tracker.hitFirstTime)})};
   };
 }
 

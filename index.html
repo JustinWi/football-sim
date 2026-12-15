@@ -80,7 +80,7 @@
         <p class="hint" id="light-hint"></p></div></section>
     </aside>
     <section id="play-target" class="panel" hidden><div class="panel-title"><div class="heading"><svg><use href="#i-target"/></svg><h2>Impact map</h2></div><span class="micro" id="map-size"></span></div><div class="map-wrap"><div class="target-map" id="map"><div class="bullseye"></div><div id="markers"></div></div></div>
-      <div id="latest" class="hit-readout">Waiting for the first hit</div></section>
+      <div class="hit-readout"><div id="latest">Waiting for the first hit</div><div id="latest-speed"></div></div></section>
     <section id="history" class="panel" hidden><div class="panel-title"><div class="heading"><svg><use href="#i-target"/></svg><h2>Recent hits</h2></div><span class="micro">Last 10</span></div><div id="hit-list"></div></section>
   </div>
   <p role="status" id="notice"></p>
@@ -91,7 +91,7 @@
   <svg id="projected-rings" preserveAspectRatio="none" aria-hidden="true"></svg>
   <div id="projected-markers" aria-hidden="true"></div>
   <div class="frame-marks" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
-  <div class="projection-distance"><span>From center</span><strong id="projected-distance">—</strong> <small>in</small><span id="projected-points"></span></div>
+  <div class="projection-distance"><span>From center</span><strong id="projected-distance">—</strong> <small>in</small><span id="projected-points"></span><span id="projected-speed"></span></div>
   <div class="projection-actions"><i id="tracking-dot" role="img" aria-label="No tracking frames"></i>
     <button id="projector-missed" class="screen-button" disabled>Missed throw</button>
     <button id="setup-projection" class="screen-button" hidden>Set corners</button>
@@ -122,6 +122,13 @@
   </div>
 </dialog>
 <dialog id="settings"><form id="settings-form"><div class="panel-title"><h2>Settings</h2><button type="button" id="close-settings" class="icon-btn" aria-label="Close settings"><svg><use href="#i-x"/></svg></button></div>
-  <div class="settings-body"><h3>Target dimensions</h3><div class="fields" id="dimensions"></div><h3>Ball detection</h3><div class="fields" id="thresholds"></div></div>
+  <div class="settings-body"><h3>Target dimensions</h3><div class="fields" id="dimensions"></div>
+    <h3>Ball speed (experimental)</h3><div class="fields" id="speed-settings">
+      <label>Ball type<select id="ball-type">
+        <option value="football">Football · 6.7 × 11 in</option><option value="baseball">Baseball · 2.9 in</option>
+        <option value="softball">Softball · 3.8 in</option><option value="foam">Foam ball · custom</option>
+      </select></label></div>
+    <p class="hint">For speed, measure the wall rectangle and calibrate from an angle with the start of the throw in view.</p>
+    <h3>Ball detection</h3><div class="fields" id="thresholds"></div></div>
   <div class="dialog-actions"><button type="button" id="cancel-settings" class="secondary">Cancel</button><button class="primary">Save settings</button></div></form></dialog>
 <script type="module" src="./app.js"></script></body></html>

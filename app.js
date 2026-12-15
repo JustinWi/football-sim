@@ -1,4 +1,4 @@
-import { defaults, homography, hue, inches, project, ringScores, scoreDistance, targetRadius, validQuad } from './vision.js';
+import { calibrateCamera, defaults, homography, hue, inches, project, ringScores, scoreDistance, targetRadius, validQuad } from './vision.js';
 
 const $ = id => document.getElementById(id);
 const video = $('video'), stage = $('stage'), overlay = $('overlay'), source = $('source');
@@ -10,6 +10,7 @@ const pages = {
 };
 const fields = {
   width: ['Width (in)', 1, 10000, 'any'], height: ['Height (in)', 1, 10000, 'any'],
+  throwDistance: ['Thrower to wall (ft)', .1, 1000, 'any'], foamDiameter: ['Foam ball diameter (in)', .1, 100, 'any'],
   threshold: ['Motion threshold', 1, 255, 1], backgroundRate: ['Background blend', 0.001, 1, 'any'],
   minArea: ['Min. area (%)', 0.001, 100, 'any'], maxArea: ['Max. area (%)', 0.001, 100, 'any'],
   minElongation: ['Min. elongation', 1, 100, 'any'], maxElongation: ['Max. elongation', 1, 100, 'any'],
@@ -28,6 +29,8 @@ function announce(message = '') { $('notice').textContent = message; }
 const areaScale = key => key.endsWith('Area') ? 100 : 1;
 const settings = { ...defaults };
 const stored = read('settings', {});
+const fieldGroups = {width:'dimensions',height:'dimensions',throwDistance:'speed-settings',foamDiameter:'speed-settings'};
+if ([...$('ball-type').options].some(option => option.value === stored.ballType)) settings.ballType = stored.ballType;
 for (const [key, [label, min, max, step]] of Object.entries(fields)) {
   const value = stored[key];
   if (Number.isFinite(value) && value*areaScale(key) >= min && value*areaScale(key) <= max) settings[key] = value;
@@ -35,7 +38,7 @@ for (const [key, [label, min, max, step]] of Object.entries(fields)) {
   wrap.textContent = label;
   Object.assign(input, { name:key, id:'setting-'+key, type:'number', min, max, step, required:true });
   wrap.append(input);
-  $(['width','height'].includes(key) ? 'dimensions' : 'thresholds').append(wrap);
+  $(fieldGroups[key] ?? 'thresholds').append(wrap);
 }
 let view = 'camera', stream = null, cameraId = '', requestId = 0, busy = false;
 let corners = [], matrix = null, savedAspect = 0, sessionCalibration = null, sampling = false, dragging = null;
@@ -217,6 +220,15 @@ async function listCameras(selected = cameraId) {
   source.replaceChildren(...options);
   source.value = options.some(option => option.value === selected) ? selected : '';
 }
+function refreshCalibration(record) {
+  const imageWidth = video.videoWidth, imageHeight = video.videoHeight;
+  if (record.imageWidth === imageWidth && record.imageHeight === imageHeight &&
+      record.wallWidth === settings.width && record.wallHeight === settings.height && 'intrinsics' in record) return record;
+  const updated = {...record,imageWidth,imageHeight,wallWidth:settings.width,wallHeight:settings.height,
+    intrinsics:calibrateCamera(record.corners,settings,imageWidth,imageHeight)};
+  if (cameraId) write(calibrationKey(),updated);
+  return updated;
+}
 function loadCalibration() {
   const record = isLive() ? sessionCalibration ?? (cameraId ? read(calibrationKey(),null) : null) : null;
   const matchesFill = record?.fill ? record.fill === fill : presentation !== 'projector';
@@ -224,6 +236,7 @@ function loadCalibration() {
     corners = record.corners.map(p => ({...p}));
     matrix = homography(corners);
     savedAspect = record.aspect;
+    sessionCalibration = refreshCalibration(record);
   } else { corners = []; matrix = null; savedAspect = 0; }
 }
 function clearHits() {
@@ -329,8 +342,7 @@ $('fill').onchange = () => {
 $('save-cal').onclick = () => {
   if (!isLive() || !validQuad(corners)) return;
   matrix = homography(corners); savedAspect = aspect();
-  sessionCalibration = {corners:corners.map(p => ({...p})),matrix,aspect:savedAspect,fill};
-  if (cameraId) write(calibrationKey(),sessionCalibration);
+  sessionCalibration = refreshCalibration({corners:corners.map(p => ({...p})),matrix,aspect:savedAspect,fill});
   clearHits();
   view = 'play'; announce(cameraId ? 'Calibration saved.' : 'Calibration applies to this camera session.');
   if (presentation === 'corners') return enterProjector();
@@ -404,10 +416,22 @@ function drawMarkers(container) {
     return mark;
   }));
 }
+function renderSpeed(container,speed) {
+  container.replaceChildren();
+  if (!speed) return;
+  const value = speed.mph === null ? speed.reason : speed.mph.toFixed(1)+' mph'+
+    (speed.method === 'time of flight' ? ' (lower bound)' : '');
+  const tag = document.createElement('small');
+  tag.className = 'speed-confidence';
+  tag.textContent = speed.confidence;
+  tag.setAttribute('aria-label','Confidence '+speed.confidence);
+  container.append('Experimental speed: '+value+' ',tag);
+}
 function renderProjection() {
   const newest = hits.at(-1);
   drawMarkers($('projected-markers'));
   $('projected-distance').textContent = newest ? newest.distance.toFixed(1) : '—';
+  renderSpeed($('projected-speed'),newest?.speed);
   $('projected-points').textContent = newest ? (newest.score ? '+'+newest.score+(newest.score === 1 ? ' point' : ' points') : 'Miss · 0 points') : '';
   $('projected-score').textContent = totalScore;
   $('projected-throws').textContent = hitCount;
@@ -418,6 +442,7 @@ function renderHits() {
   const newest = hits.at(-1);
   const signed = n => (n > 0 ? '+' : '')+n.toFixed(1);
   $('latest').textContent = newest ? 'Hit '+newest.id+' · X '+signed(newest.x)+' in · Y '+signed(newest.y)+' in · '+newest.distance.toFixed(1)+' in from center' : 'Waiting for the first hit';
+  renderSpeed($('latest-speed'),newest?.speed);
   drawMarkers($('markers'));
   if (presentation === 'projector') renderProjection();
   $('hit-list').innerHTML = hits.length ? '<table><thead><tr><th>Hit</th><th>X (in)</th><th>Y (in)</th><th>Dist (in)</th></tr></thead><tbody>'+
@@ -428,15 +453,15 @@ function recordHit(cameraPoint) {
   if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return;
   if (presentation !== 'projector' && (point.x < 0 || point.x > 1 || point.y < 0 || point.y > 1)) return;
   const measurement = inches(point,settings), score = scoreDistance(measurement.distance,settings);
-  freezeThrow('hit',cameraPoint.time,{...cameraPoint,wall:measurement},result.hitTrack);
-  lastImpact = cameraPoint; hits.push({point,...measurement,score,id:++hitCount});
+  freezeThrow('hit',cameraPoint.time,{...cameraPoint,wall:measurement},result.hitTrack,result.speed);
+  lastImpact = cameraPoint; hits.push({point,...measurement,score,speed:result.speed,id:++hitCount});
   totalScore += score; totalDistance += measurement.distance;
   if (hits.length > 10) hits.shift();
   renderHits();
   if (presentation !== 'projector') {
     $('map').classList.remove('map-flash'); void $('map').offsetWidth; $('map').classList.add('map-flash');
   }
-  announce($('latest').textContent);
+  announce($('latest').textContent+' · '+$('latest-speed').textContent);
 }
 
 async function wake() {
@@ -535,7 +560,7 @@ function startTracking() {
       if (data.hit) recordHit(data.hit);
       if (!projector && $('debug').checked) drawOverlay();
     };
-    worker.postMessage({config:{settings,corners,color,projector}});
+    worker.postMessage({config:{settings,corners,color,projector,camera:sessionCalibration.intrinsics}});
     wake(); schedule();
   } catch (error) { trackingError(error.message); }
 }
@@ -545,11 +570,18 @@ document.addEventListener('visibilitychange',() => {
 });
 window.addEventListener('pagehide',() => { requestId++; busy = false; disconnect(); render(); });
 
+function toggleFoamDiameter() {
+  const input = $('setting-foamDiameter');
+  input.disabled = input.parentElement.hidden = $('ball-type').value !== 'foam';
+}
+$('ball-type').onchange = toggleFoamDiameter;
 function openSettings() {
   for (const key of Object.keys(fields)) {
     const input = $('setting-'+key);
     input.value = +(settings[key]*areaScale(key)).toFixed(6); input.setCustomValidity('');
   }
+  $('ball-type').value = settings.ballType;
+  toggleFoamDiameter();
   $('settings').showModal();
 }
 $('open-settings').onclick = $('edit-size').onclick = openSettings;
@@ -559,8 +591,11 @@ $('settings-form').oninput = () => {
 };
 $('settings-form').onsubmit = event => {
   event.preventDefault();
-  const next = {};
-  for (const key of Object.keys(fields)) next[key] = $('setting-'+key).valueAsNumber/areaScale(key);
+  const next = {ballType:$('ball-type').value};
+  for (const key of Object.keys(fields)) {
+    const input = $('setting-'+key);
+    next[key] = input.disabled ? settings[key] : input.valueAsNumber/areaScale(key);
+  }
   for (const [min,max] of [['minArea','maxArea'],['minElongation','maxElongation']]) {
     if (next[max] < next[min]) {
       const input = $('setting-'+max); input.setCustomValidity('Enter a maximum at least as large as the minimum.');
@@ -571,6 +606,7 @@ $('settings-form').onsubmit = event => {
   stopTracking();
   if (settings.width !== next.width || settings.height !== next.height) clearHits();
   Object.assign(settings,next); write('settings',settings);
+  if (isLive() && matrix && sessionCalibration) sessionCalibration = refreshCalibration(sessionCalibration);
   $('settings').close(); if (resume) startTracking();
   render(); announce('Settings saved.');
 };
@@ -592,7 +628,7 @@ function captureFrame(data) {
       record.frames.push(frame);
       if (record.pick && data.track.some(p => p.time === record.track.at(-1)?.time)) {
         for (const p of data.track) if (p.time > record.track.at(-1).time) record.track.push(p);
-      } else if (!record.pick && ball) record.track.push({x:ball.x,y:ball.y,time});
+      } else if (!record.pick && ball) record.track.push({x:ball.x,y:ball.y,time,position3D:ball.position3D});
     }
     if (time >= record.anchor+1000) {
       record.collecting = false;
@@ -611,15 +647,15 @@ function captureFrame(data) {
   archiveOlderThrows();
   if (reviewChanged && $('review').open) updateReviewList();
 }
-function freezeThrow(trigger,anchor,pick = null,track = []) {
+function freezeThrow(trigger,anchor,pick = null,track = [],speed = null) {
   const frames = ring.filter(f => f.time >= anchor-1500 && f.time <= anchor+1000);
   if (!frames.length && trigger !== 'missed') return;
   const camera = stream.getVideoTracks()[0];
-  const record = {id:++throwNumber,trigger,anchor,pick,track:track.slice(),frames,
+  const record = {id:++throwNumber,trigger,anchor,pick,speed,track:track.slice(),frames,
     collecting:ring.at(-1).time < anchor+1000,label:trigger === 'missed' ? {kind:'missed'} : null,
-    calibration:{matrix:[...matrix],corners:corners.map(p => ({...p})),aspect:savedAspect,fill},
+    calibration:{matrix:[...matrix],corners:corners.map(p => ({...p})),aspect:savedAspect,fill,intrinsics:sessionCalibration.intrinsics},
     settings:{...settings,color,sampleRGB,projector:presentation === 'projector'},camera:{label:camera.label,...camera.getSettings(),measuredFps}};
-  if (!pick) record.track = frames.filter(f => f.ball).map(f => ({x:f.ball.x,y:f.ball.y,time:f.time}));
+  if (!pick) record.track = frames.filter(f => f.ball).map(f => ({x:f.ball.x,y:f.ball.y,time:f.time,position3D:f.ball.position3D}));
   records.push(record);
   archiveOlderThrows();
   if ($('review').open) updateReviewList();
@@ -830,9 +866,9 @@ async function exportSession() {
     saved.push(r);
   }
   saved.sort((a,b) => a.id-b.id);
-  const manifest = {version:'0.3',sessionStarted,exportedAt:date.toISOString(),timeOrigin:performance.timeOrigin,
+  const manifest = {version:'0.4',sessionStarted,exportedAt:date.toISOString(),timeOrigin:performance.timeOrigin,
     device:{userAgent:navigator.userAgent,platform:navigator.platform,screen:{width:screen.width,height:screen.height}},
-    coordinates:'Camera points and boxes are normalized from top left. Label image coordinates use frame pixels. Wall inches are relative to center, Y up.',
+    coordinates:'Camera points and boxes are normalized from top left. Label image coordinates use frame pixels. Wall inches are relative to center, Y up. position3D is in inches from the camera, X right, Y down, Z forward. Frame and track times are milliseconds.',
     throws:saved.map(r => 'throw-'+r.id+'/record.json')};
   const entries = [{name:'session.json',blob:jsonBlob(manifest)}], descriptions = [], images = [];
   let total = 22+zipCost(entries[0].name,entries[0].blob.size);
