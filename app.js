@@ -1,4 +1,4 @@
-import { calibrateCamera, defaults, estimateSpeed, homography, hue, inches, project, ringScores, scoreDistance, targetRadius, validQuad } from './vision.js';
+import { analysisToDisplay, calibrateCamera, defaults, estimateSpeed, homography, hue, inches, project, ringScores, scoreDistance, targetRadius, validQuad } from './vision.js';
 
 const $ = id => document.getElementById(id);
 const video = $('video'), stage = $('stage'), overlay = $('overlay'), source = $('source');
@@ -21,7 +21,7 @@ const previewCanvas = $('native-preview');
 let nativeInfo = null, nativeStats = null, nativeTracking = false, nativeTrack = [];
 let cameraProfiles = [], sourceExplicit = false;
 const cameraReadings = new Map();
-let nativeStart = null, previewTimer = null;
+let nativeStart = null, pollingPreview = false;
 let windowPreview = false, lastPreviewRect = '', previewLayoutFrame = 0, latestNativeThrow = null;
 const tracking = () => native ? nativeTracking : !!worker;
 if (native) fields.exposureUs = ['Exposure (µs)',50,33333,1];
@@ -84,7 +84,7 @@ function reportPreviewRect() {
   const px = x => Math.round((x-(viewport?.offsetLeft ?? 0))*scale);
   const py = y => Math.round((y-(viewport?.offsetTop ?? 0))*scale);
   const left = px(rect.left), top = py(rect.top);
-  const visible = nativeInfo && view !== 'play' && !document.hidden;
+  const visible = nativeInfo && presentation !== 'projector' && !document.hidden;
   const bounds = visible ? [left,top,px(rect.right)-left,py(rect.bottom)-top] : [0,0,0,0];
   const key = bounds.join() + presentation;
   if (key !== lastPreviewRect) {
@@ -96,19 +96,23 @@ function schedulePreviewRect() {
   if (!previewLayoutFrame) previewLayoutFrame = requestAnimationFrame(reportPreviewRect);
 }
 if (native) {
-  new ResizeObserver(schedulePreviewRect).observe(stage);
+  const layout = new ResizeObserver(schedulePreviewRect);
+  layout.observe(stage);
+  layout.observe($('play-target')); // Its hit readout can move the feed in the stacked layout.
   window.addEventListener('scroll',schedulePreviewRect,{capture:true,passive:true});
   window.addEventListener('resize',schedulePreviewRect);
   window.visualViewport?.addEventListener('resize',schedulePreviewRect);
   window.visualViewport?.addEventListener('scroll',schedulePreviewRect);
   document.addEventListener('visibilitychange',schedulePreviewRect);
+  document.addEventListener('visibilitychange',refreshPreview);
 }
 function showNativePreview() {
-  const shown = nativeInfo && windowPreview && view !== 'play';
+  const shown = nativeInfo && windowPreview && presentation !== 'projector';
   document.documentElement.classList.toggle('native-window',!!shown);
-  previewCanvas.hidden = !nativeInfo || shown;
-  $('resolution').textContent = nativeInfo ? (shown ? nativeInfo.captureWidth+' × '+nativeInfo.captureHeight :
+  previewCanvas.hidden = !nativeInfo || shown || presentation === 'projector';
+  $('resolution').textContent = nativeInfo ? (previewCanvas.hidden ? nativeInfo.captureWidth+' × '+nativeInfo.captureHeight :
     nativeInfo.width+' × '+nativeInfo.height)+' PX' : '— × — PX';
+  refreshPreview();
 }
 
 function render() {
@@ -131,7 +135,6 @@ function render() {
   $('cal-controls').hidden = !cal;
   for (const id of ['play-controls','play-target','history']) $(id).hidden = !play;
   video.hidden = !live || !!native;
-  previewCanvas.hidden = !native || !live;
   $('standby').hidden = live;
   $('live-state').innerHTML = '<i></i>' + (live ? 'Live' : 'Offline');
   $('live-state').classList.toggle('live',live);
@@ -331,7 +334,6 @@ function disconnect(keepHistory = false) {
   if (native) {
     nativeStart?.reject(new Error('Camera request replaced.'));
     nativeStart = null; nativeInfo = nativeStats = latestNativeThrow = null; windowPreview = false; native.stop();
-    clearTimeout(previewTimer);
     renderCameraDiagnostics();
   }
   for (const track of stream?.getTracks() || []) track.stop();
@@ -355,7 +357,6 @@ async function connect(device = native && !sourceExplicit ? '' : source.value, r
       if (resumeSession && oldCamera !== cameraId) clearHits();
       loadCalibration(); await listCameras(info.id);
       if (view === 'play' && (!resumeSession || wasTracking)) startTracking();
-      refreshPreview(token);
       return true;
     }
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('Open the app on HTTPS or localhost to enable a camera.');
@@ -401,10 +402,15 @@ async function readAnalysisImage(token) {
   } catch { /* A camera switch can invalidate a pending preview. */ }
   return false;
 }
-async function refreshPreview(token) {
-  if (token !== requestId || !nativeInfo) return;
-  if (presentation !== 'projector' && !document.hidden && (!windowPreview || view === 'play')) await readAnalysisImage(token);
-  if (token === requestId && nativeInfo) previewTimer = setTimeout(() => refreshPreview(token),60);
+async function refreshPreview() {
+  if (pollingPreview) return;
+  pollingPreview = true;
+  try {
+    while (nativeInfo && !previewCanvas.hidden && !document.hidden) {
+      await readAnalysisImage(requestId);
+      await new Promise(resolve => setTimeout(resolve,60));
+    }
+  } finally { pollingPreview = false; }
 }
 if (native) window.fieldlineEvent = (name,data) => {
   if (name === 'notice') return announce(data);
@@ -549,11 +555,17 @@ function drawOverlay() {
     for (const [k,v] of Object.entries(attrs)) node.setAttribute(k,v);
     nodes.push(node); return node;
   }
-  const points = path => path.map(p => p.x*w+','+p.y*h).join(' ');
+  const display = p => analysisToDisplay(p,w,h);
+  const points = path => path.map(display).map(({x,y}) => x+','+y).join(' ');
+  function circle(p,r,attrs) {
+    const {x,y} = display(p);
+    shape('circle',{cx:x,cy:y,r,...attrs});
+  }
   if (view !== 'camera' && corners.length) {
     shape(corners.length === 4?'polygon':'polyline',{points:points(corners),fill:corners.length===4?'#bdff7812':'none',stroke:'#c2f879','stroke-width':2});
     if (view === 'calibrate') corners.forEach((p,i) => {
-      const cx = Math.max(10,Math.min(w-10,p.x*w)), cy = Math.max(10,Math.min(h-10,p.y*h));
+      const {x,y} = display(p);
+      const cx = Math.max(10,Math.min(w-10,x)), cy = Math.max(10,Math.min(h-10,y));
       shape('circle',{cx,cy,r:10,fill:'#c2f879',stroke:'#182116'});
       shape('text',{x:cx,y:cy+4,'text-anchor':'middle','font-size':12,fill:'#152015'}).textContent = i+1;
     });
@@ -562,15 +574,15 @@ function drawOverlay() {
     if (result?.track.length) shape('polyline',{points:points(result.track),fill:'none',stroke:'#ffba7b','stroke-width':2});
     if (result?.ball) {
       const [x,y,bw,bh] = result.ball.box;
-      shape('rect',{x:x*w,y:y*h,width:bw*w,height:bh*h,fill:'none',stroke:'#81deff','stroke-width':2});
+      const size = display({x:bw,y:bh});
+      shape('rect',{...display({x,y}),width:size.x,height:size.y,fill:'none',stroke:'#81deff','stroke-width':2});
     }
     if (impactTrack) {
       shape('polyline',{points:points(impactTrack.points),fill:'none',stroke:'#ffe27a','stroke-width':1.5,'stroke-dasharray':'4 3'});
-      for (const p of impactTrack.points) shape('circle',{cx:p.x*w,cy:p.y*h,r:2.5,fill:'#ffe27a'});
-      const {x,y} = impactTrack.hit;
-      shape('circle',{cx:x*w,cy:y*h,r:11,fill:'none',stroke:'#ff5fa2','stroke-width':3});
+      for (const p of impactTrack.points) circle(p,2.5,{fill:'#ffe27a'});
+      circle(impactTrack.hit,11,{fill:'none',stroke:'#ff5fa2','stroke-width':3});
     }
-    if (lastImpact) shape('circle',{cx:lastImpact.x*w,cy:lastImpact.y*h,r:7,fill:'#ff9d63',stroke:'white'});
+    if (lastImpact) circle(lastImpact,7,{fill:'#ff9d63',stroke:'white'});
   }
   overlay.replaceChildren(...nodes);
 }

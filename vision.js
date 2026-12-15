@@ -8,6 +8,11 @@ export const defaults = Object.freeze({
 // The football's minor axis measures its 6.7 inch diameter in any orientation.
 export const ballDiameters = {football:6.7, baseball:2.9, softball:3.8};
 
+// The tracker normalizes the upright image. Both preview layers fill the same stage.
+export function analysisToDisplay({x,y}, width, height) {
+  return {x:x*width,y:y*height};
+}
+
 export function project(matrix, { x, y }) {
   const w = matrix[6] * x + matrix[7] * y + 1;
   return { x: (matrix[0] * x + matrix[1] * y + matrix[2]) / w,

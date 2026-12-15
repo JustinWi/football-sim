@@ -2,10 +2,22 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { roundThrow } from './native-vectors.mjs';
 import { defaults, homography, project, validQuad, inches, components, createDetector, createTracker, createFrameAnalyzer, scoreDistance, hue,
-  calibrateCamera, estimateSpeed } from '../vision.js';
+  analysisToDisplay, calibrateCamera, estimateSpeed } from '../vision.js';
 
 const square = [{x:0,y:0},{x:1,y:0},{x:1,y:1},{x:0,y:1}];
 const close = (a,b) => assert.ok(Math.abs(a-b) < 1e-8, 'Expected '+a+' ≈ '+b);
+
+test('normalized analysis points follow the displayed feed across aspect and orientation changes', () => {
+  // (168, 31.5) in the 224 × 126 analysis frame, already normalized by the tracker.
+  const point = {x:168/224,y:31.5/126};
+  for (const [width,height,x,y] of [
+    [640,360,480,90], [360,640,270,160],
+    [800,600,600,150], [600,800,450,200]
+  ]) {
+    assert.deepEqual(analysisToDisplay(point,width,height),{x,y});
+    assert.deepEqual(analysisToDisplay({x:1,y:1},width,height),{x:width,y:height});
+  }
+});
 
 test('one tilted metric rectangle recovers focal length and the wall plane', () => {
   const f = 890, width = 1280, height = 720;
