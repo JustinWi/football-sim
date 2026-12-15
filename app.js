@@ -40,10 +40,13 @@ for (const [key, [label, min, max, step]] of Object.entries(fields)) {
 let view = 'camera', stream = null, cameraId = '', requestId = 0, busy = false;
 let corners = [], matrix = null, savedAspect = 0, sessionCalibration = null, sampling = false, dragging = null;
 let color = read('color', null);
+let sampleRGB = read('sampleRGB',null);
+if (!Array.isArray(sampleRGB) || sampleRGB.length !== 3 || !sampleRGB.every(v => Number.isFinite(v) && v >= 0 && v <= 255)) sampleRGB = null;
+let fill = read('fill','16:9') === '4:3' ? '4:3' : '16:9';
 if (!Number.isFinite(color) || color < 0 || color >= 360) color = null;
 let hits = [], hitCount = 0, totalScore = 0, totalDistance = 0, lastImpact = null, impactTrack = null, result = null;
 let presentation = '', displayChangedAt = null, frameTimeout = null;
-let worker = null, generation = 0, pending = false, frameId = null, lastVideoTime = -1;
+let worker = null, generation = 0, frameId = null, lastVideoTime = -1, fallbackDelivery, lastCaptureTime = null;
 let useVideoCallback = false;
 let lock = null, lockEpoch = 0;
 const sampleCanvas = document.createElement('canvas');
@@ -56,6 +59,8 @@ const calibrationKey = () => 'calibration.' + cameraId;
 const sameAspect = ratio => Math.abs(aspect()/ratio - 1) < 0.015;
 
 function render() {
+  document.documentElement.style.setProperty('--fill',fill === '4:3' ? 4/3 : 16/9);
+  $('fill').value = fill;
   document.body.dataset.view = view;
   [$('title').textContent, $('intro').textContent] = pages[view];
   for (const button of document.querySelectorAll('nav button')) {
@@ -106,6 +111,9 @@ function render() {
   $('reset-cal').disabled = !corners.length;
   $('play-guide').textContent = !live ? 'Connect a camera to start tracking.' : !matrix ? 'Set the target corners to start tracking.' : worker ? 'Tracking is active. Aim for the bullseye.' : 'Tracking is paused.';
   $('play-action').textContent = !live ? 'Camera setup' : !matrix ? 'Calibrate target' : worker ? 'Pause tracking' : 'Resume tracking';
+  $('lighting').hidden = !(cal || (play && $('debug').checked));
+  $('debug-tools').hidden = !$('debug').checked;
+  updateLighting();
   drawOverlay();
 }
 
@@ -159,6 +167,7 @@ async function expandPresentation() {
 function enterProjector(expand = true) {
   stopTracking();
   setPresentation('projector');
+  loadCalibration();
   if (expand) expandPresentation();
   view = 'play';
   render(); drawRings(); renderProjection();
@@ -173,7 +182,7 @@ function exitPresentation() {
   if (wasProjector) stopTracking();
   try { screen.orientation?.unlock?.(); } catch { /* Optional platform API. */ }
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-  if (wasProjector) startTracking();
+  if (wasProjector) { loadCalibration(); startTracking(); }
   render();
   $(wasProjector ? 'open-projector' : 'project-corners').focus({preventScroll:true});
 }
@@ -210,7 +219,8 @@ async function listCameras(selected = cameraId) {
 }
 function loadCalibration() {
   const record = isLive() ? sessionCalibration ?? (cameraId ? read(calibrationKey(),null) : null) : null;
-  if (record && sameAspect(record.aspect) && Array.isArray(record.corners) && validQuad(record.corners)) {
+  const matchesFill = record?.fill ? record.fill === fill : presentation !== 'projector';
+  if (record && matchesFill && sameAspect(record.aspect) && Array.isArray(record.corners) && validQuad(record.corners)) {
     corners = record.corners.map(p => ({...p}));
     matrix = homography(corners);
     savedAspect = record.aspect;
@@ -231,7 +241,7 @@ async function connect(device = source.value) {
   try {
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('Open the app on HTTPS or localhost to enable a camera.');
     const camera = device ? {deviceId:{exact:device}} : {facingMode:'environment'};
-    const media = await navigator.mediaDevices.getUserMedia({ audio:false,video:{...camera,width:{ideal:1280},height:{ideal:720}} });
+    const media = await navigator.mediaDevices.getUserMedia({ audio:false,video:{...camera,width:{ideal:1280,max:1280},height:{ideal:720,max:720},frameRate:{ideal:60}} });
     if (token !== requestId) { media.getTracks().forEach(t => t.stop()); return false; }
     stream = media; video.srcObject = media;
     video.hidden = false; // Android Chrome can hold play() for a display:none muted video.
@@ -273,7 +283,7 @@ $('sample').onclick = async () => {
   if (busy || (!isLive() && !await connect()) || view !== 'camera') return;
   sampling = !sampling; render();
 };
-$('clear-color').onclick = () => { color = null; sampling = false; write('color',null); render(); };
+$('clear-color').onclick = () => { color = null; sampleRGB = null; sampling = false; write('color',null); write('sampleRGB',null); render(); };
 function position(event) {
   const rect = overlay.getBoundingClientRect(), clamp = n => Math.max(0,Math.min(1,n));
   return { x:clamp((event.clientX-rect.left)/rect.width), y:clamp((event.clientY-rect.top)/rect.height) };
@@ -283,9 +293,10 @@ function pickColor(p) {
   const y = Math.min(video.videoHeight-1,Math.floor(p.y*video.videoHeight));
   sampleCanvas.width = sampleCanvas.height = 1;
   sampleContext.drawImage(video,x,y,1,1,0,0,1,1);
-  const picked = hue(...sampleContext.getImageData(0,0,1,1).data);
+  const rgb = Array.from(sampleContext.getImageData(0,0,1,1).data.slice(0,3));
+  const picked = hue(...rgb);
   if (picked === null) { announce('Tap a brighter, more saturated part of the ball.'); return; }
-  color = picked; write('color',color); sampling = false; announce('Ball color saved.'); render();
+  color = picked; sampleRGB = rgb; write('color',color); write('sampleRGB',rgb); sampling = false; announce('Ball color saved.'); render();
 }
 overlay.onpointerdown = event => {
   if (!isLive() || dragging || !event.isPrimary) return;
@@ -311,10 +322,14 @@ overlay.onlostpointercapture = () => {
   if (corners.length === 4 && !validQuad(corners)) announce('Place the corners clockwise, starting at the top left.');
 };
 $('reset-cal').onclick = () => { corners = []; announce('Tap four corners, then save the new calibration.'); render(); };
+$('fill').onchange = () => {
+  fill = $('fill').value; write('fill',fill); loadCalibration(); render();
+  announce('Tap the four outer corners of the white projector frame.');
+};
 $('save-cal').onclick = () => {
   if (!isLive() || !validQuad(corners)) return;
   matrix = homography(corners); savedAspect = aspect();
-  sessionCalibration = {corners:corners.map(p => ({...p})),matrix,aspect:savedAspect};
+  sessionCalibration = {corners:corners.map(p => ({...p})),matrix,aspect:savedAspect,fill};
   if (cameraId) write(calibrationKey(),sessionCalibration);
   clearHits();
   view = 'play'; announce(cameraId ? 'Calibration saved.' : 'Calibration applies to this camera session.');
@@ -359,7 +374,7 @@ function drawOverlay() {
   overlay.replaceChildren(...nodes);
 }
 new ResizeObserver(drawOverlay).observe(stage);
-$('debug').onchange = drawOverlay;
+$('debug').onchange = render;
 
 function drawRings() {
   const svg = $('projected-rings'), radius = targetRadius(settings);
@@ -413,6 +428,7 @@ function recordHit(cameraPoint) {
   if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return;
   if (presentation !== 'projector' && (point.x < 0 || point.x > 1 || point.y < 0 || point.y > 1)) return;
   const measurement = inches(point,settings), score = scoreDistance(measurement.distance,settings);
+  freezeThrow('hit',cameraPoint.time,{...cameraPoint,wall:measurement},result.hitTrack);
   lastImpact = cameraPoint; hits.push({point,...measurement,score,id:++hitCount});
   totalScore += score; totalDistance += measurement.distance;
   if (hits.length > 10) hits.shift();
@@ -434,7 +450,14 @@ async function wake() {
   } catch { /* Power saving and browser policy may deny the lock. */ }
 }
 function stopTracking() {
-  generation++; pending = false;
+  generation++;
+  for (const record of records) {
+    if (record.collecting) { record.collecting = false; record.captureEnded = 'tracking stopped'; }
+  }
+  archiveOlderThrows();
+  if ($('review').open) updateReviewList();
+  ring = []; ringBytes = 0; fpsStart = null; measuredFps = null; lastCaptureTime = null;
+  $('missed').disabled = $('projector-missed').disabled = true;
   if (frameId !== null) {
     if (useVideoCallback) video.cancelVideoFrameCallback(frameId);
     else cancelAnimationFrame(frameId);
@@ -458,7 +481,7 @@ function processFrame(now, metadata) {
   // Either counter may stall for a hidden MediaStream video, so a change in either is a new frame.
   const decodedFrames = presentation === 'projector' ? video.getVideoPlaybackQuality?.().totalVideoFrames+':'+video.currentTime : null;
   const frameKey = metadata?.presentedFrames ?? decodedFrames ?? video.currentTime;
-  if (!pending && video.readyState >= 2 && !stream.getVideoTracks()[0]?.muted && frameKey !== lastVideoTime) {
+  if (video.readyState >= 2 && !stream.getVideoTracks()[0]?.muted && frameKey !== lastVideoTime) {
     lastVideoTime = frameKey;
     if (presentation === 'projector') {
       setFrameStatus(true);
@@ -466,11 +489,12 @@ function processFrame(now, metadata) {
       frameTimeout = setTimeout(() => setFrameStatus(false),1000);
     }
     const time = now;
+    lastCaptureTime = time;
     const scale = Math.min(320/video.videoWidth,320/video.videoHeight,1);
     const width = Math.max(1,Math.round(video.videoWidth*scale)), height = Math.max(1,Math.round(video.videoHeight*scale));
     const message = {width,height,time,generation,displayChangedAt};
     try {
-      if (typeof VideoFrame !== 'undefined' && typeof OffscreenCanvas !== 'undefined') {
+      if (typeof VideoFrame !== 'undefined' && typeof OffscreenCanvas !== 'undefined' && OffscreenCanvas.prototype.convertToBlob) {
         message.frame = new VideoFrame(video,{timestamp:Math.round(time*1000)});
         worker.postMessage(message,[message.frame]);
       } else {
@@ -479,9 +503,11 @@ function processFrame(now, metadata) {
         }
         fallbackContext.drawImage(video,0,0,width,height);
         message.pixels = fallbackContext.getImageData(0,0,width,height).data;
-        worker.postMessage(message,[message.pixels.buffer]);
+        const jpeg = new Promise(resolve => fallbackCanvas.toBlob(resolve,'image/jpeg',.68));
+        fallbackDelivery = Promise.all([fallbackDelivery,jpeg]).then(([,image]) => {
+          if (message.generation === generation) worker.postMessage({...message,jpeg:image},[message.pixels.buffer]);
+        }).catch(error => { if (message.generation === generation) trackingError(error.message); });
       }
-      pending = true;
     } catch (error) { trackingError(error.message); return; }
   }
   schedule();
@@ -493,18 +519,19 @@ function startTracking() {
   useVideoCallback = !projector && !!video.requestVideoFrameCallback;
   displayChangedAt = projector ? performance.now() : null;
   lastVideoTime = -1;
+  fallbackDelivery = Promise.resolve();
   try {
     worker = new Worker(new URL('./vision.js',import.meta.url),{type:'module'});
     worker.onerror = () => trackingError('The vision worker could not run.');
     worker.onmessage = ({data}) => {
       if (data.generation !== generation || !worker) return;
-      pending = false;
       if (data.error) return trackingError(data.error);
+      captureFrame(data);
       if (data.displayChangedAt !== displayChangedAt) return;
       result = data;
       // Keep the hit's whole track (approach, bounce and fall) for the debug view.
-      if (data.hit) impactTrack = {hit:data.hit,points:data.track};
-      else if (impactTrack && data.track.some(p => p.time === impactTrack.hit.time)) impactTrack.points = data.track;
+      if (data.hit) impactTrack = {hit:data.hit,points:data.hitTrack};
+      else if (impactTrack && data.track.some(p => p.time === impactTrack.points[0]?.time)) impactTrack.points = data.track;
       if (data.hit) recordHit(data.hit);
       if (!projector && $('debug').checked) drawOverlay();
     };
@@ -546,6 +573,343 @@ $('settings-form').onsubmit = event => {
   Object.assign(settings,next); write('settings',settings);
   $('settings').close(); if (resume) startTracking();
   render(); announce('Settings saved.');
+};
+// Camera timestamps are monotonic milliseconds. Review and export use the same original frame indices.
+const records = [], archived = [];
+const sessionStarted = new Date().toISOString();
+let ring = [], ringBytes = 0, throwNumber = 0;
+let fpsStart = null, frameCount = 0, measuredFps = null;
+function captureFrame(data) {
+  const {time,width,height,jpeg,candidates,ball} = data;
+  const frame = {time,width,height,jpeg,candidates,ball};
+  frame.bytes = jpeg.size + 512 + candidates.length*448;
+  ring.push(frame); ringBytes += frame.bytes;
+  while (ring.length && (time-ring[0].time > 3000 || ringBytes > 30_000_000)) ringBytes -= ring.shift().bytes;
+  let reviewChanged = false;
+  for (const record of records) {
+    if (!record.collecting) continue;
+    if (time >= record.anchor-1500 && time <= record.anchor+1000) {
+      record.frames.push(frame);
+      if (record.pick && data.track.some(p => p.time === record.track.at(-1)?.time)) {
+        for (const p of data.track) if (p.time > record.track.at(-1).time) record.track.push(p);
+      } else if (!record.pick && ball) record.track.push({x:ball.x,y:ball.y,time});
+    }
+    if (time >= record.anchor+1000) {
+      record.collecting = false;
+      reviewChanged = true;
+    }
+  }
+  $('missed').disabled = $('projector-missed').disabled = !ring.length;
+  const received = performance.now();
+  if (fpsStart === null) { fpsStart = received; frameCount = 0; }
+  else {
+    frameCount++;
+    if (received-fpsStart >= 1000) {
+      measuredFps = 1000*frameCount/(received-fpsStart); fpsStart = received; frameCount = 0;
+    }
+  }
+  archiveOlderThrows();
+  if (reviewChanged && $('review').open) updateReviewList();
+}
+function freezeThrow(trigger,anchor,pick = null,track = []) {
+  const frames = ring.filter(f => f.time >= anchor-1500 && f.time <= anchor+1000);
+  if (!frames.length && trigger !== 'missed') return;
+  const camera = stream.getVideoTracks()[0];
+  const record = {id:++throwNumber,trigger,anchor,pick,track:track.slice(),frames,
+    collecting:ring.at(-1).time < anchor+1000,label:trigger === 'missed' ? {kind:'missed'} : null,
+    calibration:{matrix:[...matrix],corners:corners.map(p => ({...p})),aspect:savedAspect,fill},
+    settings:{...settings,color,sampleRGB,projector:presentation === 'projector'},camera:{label:camera.label,...camera.getSettings(),measuredFps}};
+  if (!pick) record.track = frames.filter(f => f.ball).map(f => ({x:f.ball.x,y:f.ball.y,time:f.time}));
+  records.push(record);
+  archiveOlderThrows();
+  if ($('review').open) updateReviewList();
+}
+function archiveOlderThrows() {
+  while (records.length > 20 && !records[0].collecting) {
+    // Release the older review object graph. Browser-managed blobs retain its export data.
+    const old = records.shift();
+    const {frames,...metadata} = old;
+    const images = [], offsets = [];
+    let offset = 0;
+    for (const frame of frames) {
+      offsets.push(offset); images.push(frame.jpeg); offset += frame.jpeg.size;
+    }
+    archived.push({metadata:new Blob([JSON.stringify({...metadata,frames:frames.map(frameMetadata)})]),
+      images:new Blob(images),offsets});
+  }
+}
+function missedThrow() {
+  if (!worker || !ring.length || !matrix) return;
+  freezeThrow('missed',lastCaptureTime ?? ring.at(-1).time);
+  announce('Missed throw recorded. Open Review throws to mark the impact.');
+}
+$('missed').onclick = missedThrow;
+// Handle this button before the projector's tap-to-exit handler.
+$('projector-missed').onclick = event => { event.stopPropagation(); missedThrow(); };
+
+function updateLighting() {
+  if ($('lighting').hidden) return;
+  const fps = stream?.getVideoTracks()[0]?.getSettings().frameRate;
+  $('fps').textContent = 'Camera '+(fps ? fps.toFixed(1) : '—')+' fps · Processed '+(measuredFps?.toFixed(1) ?? '—')+' fps';
+  let light = null, contrast = null;
+  const calibrated = validQuad(corners);
+  if (isLive() && video.readyState >= 2) {
+    const w = 48, h = Math.max(1,Math.round(w/aspect()));
+    sampleCanvas.width = w; sampleCanvas.height = h;
+    sampleContext.drawImage(video,0,0,w,h);
+    const pixels = sampleContext.getImageData(0,0,w,h).data;
+    const map = calibrated ? homography(corners) : null;
+    let count = 0, brightnessTotal = 0, difference = 0;
+    for (let i = 0; i < w*h; i++) {
+      if (map) {
+        const p = project(map,{x:(i%w+.5)/w,y:(Math.floor(i/w)+.5)/h});
+        if (p.x < 0 || p.x > 1 || p.y < 0 || p.y > 1) continue;
+      }
+      const r = pixels[i*4], g = pixels[i*4+1], b = pixels[i*4+2];
+      brightnessTotal += .2126*r + .7152*g + .0722*b;
+      if (sampleRGB) difference += Math.max(Math.abs(r-sampleRGB[0]),Math.abs(g-sampleRGB[1]),Math.abs(b-sampleRGB[2]));
+      count++;
+    }
+    if (count) {
+      light = Math.round(brightnessTotal/count/2.55);
+      if (sampleRGB) contrast = Math.round(difference/count/2.55);
+    }
+  }
+  for (const [id,value] of [['brightness',light],['contrast',contrast]]) {
+    $(id).value = value ?? 0; $(id+'-value').textContent = value === null ? '—' : value+'%';
+  }
+  $('light-hint').textContent = light === null ? 'Enable the camera to check lighting.' :
+    !calibrated ? 'Showing the whole frame. Set four corners to measure the target.' :
+    contrast === null ? 'Pick the ball color in Camera to measure contrast.' :
+    contrast < 20 || Math.max(...sampleRGB) < 65 ? 'More light on the ball' : 'OK';
+}
+setInterval(() => { if (!document.hidden && presentation !== 'projector') updateLighting(); },500);
+
+let reviewing = null, frameIndex = 0, correcting = false, imageURL = null;
+function closestFrame(record,time) {
+  return record.frames.reduce((best,f,i,frames) =>
+    Math.abs(f.time-time) < Math.abs(frames[best].time-time) ? i : best,0);
+}
+function updateReviewList() {
+  $('throw-select').replaceChildren(...records.slice().reverse().map(r =>
+    new Option('Throw '+r.id+' · '+(r.trigger === 'hit' ? 'Detected' : 'Missed')+(r.collecting ? ' · Recording' : ''),r.id)));
+  if (!records.includes(reviewing)) selectThrow(records.at(-1));
+  else { $('throw-select').value = reviewing.id; drawReview(); }
+}
+function selectThrow(record) {
+  reviewing = record; correcting = false;
+  if (record) {
+    $('throw-select').value = record.id;
+    frameIndex = record.label?.frameIndex ?? closestFrame(record,record.anchor);
+  }
+  drawReview();
+}
+function releaseReviewImage() {
+  if (imageURL) URL.revokeObjectURL(imageURL);
+  imageURL = null;
+}
+function drawReview() {
+  const r = reviewing;
+  const hasFrames = !!r?.frames.length;
+  $('review-empty').hidden = hasFrames; $('review-content').hidden = !hasFrames;
+  $('export-throws').disabled = !r || records.some(record => record.collecting) || exporting;
+  if (!hasFrames) return;
+  const f = r.frames[frameIndex], img = $('review-image'), canvas = $('review-overlay');
+  releaseReviewImage();
+  img.width = f.width; img.height = f.height; img.src = imageURL = URL.createObjectURL(f.jpeg);
+  // Draw at display resolution so rejection labels remain legible on a phone.
+  canvas.width = Math.max(f.width,canvas.clientWidth || f.width);
+  canvas.height = Math.round(canvas.width*f.height/f.width);
+  const ctx = canvas.getContext('2d'), w = canvas.width, h = canvas.height;
+  ctx.lineWidth = 2; ctx.font = '12px sans-serif';
+  for (const c of f.candidates) {
+    const [x,y,bw,bh] = c.box;
+    ctx.strokeStyle = c.accepted ? '#69ff72' : '#acacac'; ctx.strokeRect(x*w,y*h,bw*w,bh*h);
+    if (c.reason) {
+      const lx = Math.max(0,Math.min(x*w,w-ctx.measureText(c.reason).width-3)), ly = Math.max(13,y*h);
+      ctx.fillStyle = '#161616'; ctx.fillRect(lx,ly-12,ctx.measureText(c.reason).width+3,14);
+      ctx.fillStyle = '#ddd'; ctx.fillText(c.reason,lx+1,ly);
+    }
+  }
+  ctx.strokeStyle = '#87c9ff'; ctx.beginPath();
+  r.track.forEach((p,i) => {
+    if (!i || p.time-r.track[i-1].time > 150) ctx.moveTo(p.x*w,p.y*h);
+    else ctx.lineTo(p.x*w,p.y*h);
+  });
+  ctx.stroke();
+  for (const p of r.track) { ctx.fillStyle = '#87c9ff'; ctx.fillRect(p.x*w-2,p.y*h-2,4,4); }
+  for (const [p,color] of [[r.pick,'#ffa64d'],[r.label?.point,'#ff82d4']]) {
+    if (p) { ctx.strokeStyle = color; ctx.beginPath(); ctx.arc(p.x*w,p.y*h,8,0,2*Math.PI); ctx.stroke(); }
+  }
+  $('frame-index').max = r.frames.length-1; $('frame-index').value = frameIndex;
+  $('prev-frame').disabled = frameIndex === 0; $('next-frame').disabled = frameIndex === r.frames.length-1;
+  $('frame-info').textContent = 'Frame '+(frameIndex+1)+' / '+r.frames.length+' · '+Math.round(f.time-r.anchor)+' ms from '+(r.pick ? 'pick' : 'missed tap');
+  $('correct').setAttribute('aria-pressed',String(correcting));
+  $('snap-option').hidden = !correcting;
+  $('label-false').disabled = !r.pick; $('label-miss').disabled = !!r.pick;
+  const label = r.label;
+  $('label-info').textContent = correcting ? 'Tap the impact on this frame, or enable track selection and tap a blue point.' :
+    label?.point ? 'Frame '+(label.frameIndex+1)+' · X '+label.wall.x.toFixed(1)+' in · Y '+label.wall.y.toFixed(1)+' in · '+
+      (label.errorInches === null ? 'No app pick' : 'Error '+label.errorInches.toFixed(1)+' in') :
+    label?.kind === 'false' ? 'Marked as a false hit.' : label?.kind === 'missed' ? 'Missed hit. Select Correct impact to place it.' : '';
+}
+$('review-open').onclick = () => {
+  $('export-status').textContent = ''; $('review').showModal(); reviewing = null; updateReviewList();
+};
+$('review-close').onclick = () => $('review').close();
+$('review').onclose = () => { releaseReviewImage(); clearExport(); };
+$('throw-select').onchange = () => selectThrow(records.find(r => r.id === Number($('throw-select').value)));
+$('frame-index').oninput = event => { frameIndex = event.target.valueAsNumber; drawReview(); };
+$('prev-frame').onclick = () => { frameIndex--; drawReview(); };
+$('next-frame').onclick = () => { frameIndex++; drawReview(); };
+$('correct').onclick = () => { correcting = !correcting; drawReview(); };
+$('label-false').onclick = () => { reviewing.label = {kind:'false'}; correcting = false; drawReview(); };
+$('label-miss').onclick = () => { reviewing.label = {kind:'missed'}; correcting = true; drawReview(); };
+$('review-overlay').onclick = event => {
+  if (!correcting) return;
+  const rect = event.currentTarget.getBoundingClientRect(), r = reviewing;
+  let point = {x:(event.clientX-rect.left)/rect.width,y:(event.clientY-rect.top)/rect.height};
+  let near = 16, snap = null;
+  for (const p of $('snap-track').checked ? r.track : []) {
+    const distance = Math.hypot((p.x-point.x)*rect.width,(p.y-point.y)*rect.height);
+    if (distance < near && p.time >= r.frames[0].time && p.time <= r.frames.at(-1).time) { near = distance; snap = p; }
+  }
+  if ($('snap-track').checked && !snap) return;
+  if (snap) { frameIndex = closestFrame(r,snap.time); point = {x:snap.x,y:snap.y}; }
+  const f = r.frames[frameIndex], wall = inches(project(r.calibration.matrix,point),r.settings);
+  r.label = {kind:r.pick ? 'corrected' : 'missed',frameIndex,time:f.time,point,image:{x:point.x*f.width,y:point.y*f.height},wall,
+    errorInches:r.pick ? Math.hypot(wall.x-r.pick.wall.x,wall.y-r.pick.wall.y) : null};
+  correcting = false; drawReview();
+};
+
+function frameMetadata({jpeg,bytes,...frame}) { return frame; }
+
+// ZIP32, method 0 (stored). All names generated below are ASCII.
+const crcTable = Uint32Array.from({length:256},(_,i) => {
+  let crc = i;
+  for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+  return crc >>> 0;
+});
+const zipCost = (name,size) => 76+2*name.length+size;
+async function storeZip(entries,date) {
+  const parts = [], directory = [];
+  let offset = 0, centralSize = 0;
+  const dosTime = (date.getHours()<<11) | (date.getMinutes()<<5) | (date.getSeconds()>>1);
+  const dosDate = ((date.getFullYear()-1980)<<9) | ((date.getMonth()+1)<<5) | date.getDate();
+  for (const {name,blob} of entries) {
+    const filename = new TextEncoder().encode(name);
+    let crc = 0xffffffff;
+    for (const byte of new Uint8Array(await blob.arrayBuffer())) crc = crcTable[(crc^byte)&255] ^ (crc>>>8);
+    crc = (crc^0xffffffff)>>>0;
+    const local = new Uint8Array(30), central = new Uint8Array(46);
+    const lh = new DataView(local.buffer), ch = new DataView(central.buffer);
+    lh.setUint32(0,0x04034b50,true); ch.setUint32(0,0x02014b50,true); ch.setUint16(4,20,true);
+    for (const [header,start] of [[lh,4],[ch,6]]) {
+      header.setUint16(start,20,true); header.setUint16(start+6,dosTime,true);
+      header.setUint16(start+8,dosDate,true); header.setUint32(start+10,crc,true);
+      header.setUint32(start+14,blob.size,true); header.setUint32(start+18,blob.size,true);
+      header.setUint16(start+22,filename.length,true);
+    }
+    ch.setUint32(42,offset,true);
+    parts.push(local,filename,blob); directory.push(central,filename);
+    offset += local.length+filename.length+blob.size; centralSize += central.length+filename.length;
+  }
+  const end = new Uint8Array(22), footer = new DataView(end.buffer);
+  footer.setUint32(0,0x06054b50,true); footer.setUint16(8,entries.length,true);
+  footer.setUint16(10,entries.length,true); footer.setUint32(12,centralSize,true); footer.setUint32(16,offset,true);
+  return new Blob([...parts,...directory,end],{type:'application/zip'});
+}
+const jsonBlob = data => new Blob([JSON.stringify(data)],{type:'application/json'});
+async function exportSession() {
+  const date = new Date(), archive = archived.slice();
+  // Snapshot labels, settings and frame membership before yielding to the live camera.
+  const saved = records.map(r => ({...r,frames:r.frames.slice(),track:r.track.slice()}));
+  for (const old of archive) {
+    const r = JSON.parse(await old.metadata.text());
+    r.frames.forEach((f,i) => { f.jpeg = old.images.slice(old.offsets[i],old.offsets[i+1] ?? old.images.size,'image/jpeg'); });
+    saved.push(r);
+  }
+  saved.sort((a,b) => a.id-b.id);
+  const manifest = {version:'0.3',sessionStarted,exportedAt:date.toISOString(),timeOrigin:performance.timeOrigin,
+    device:{userAgent:navigator.userAgent,platform:navigator.platform,screen:{width:screen.width,height:screen.height}},
+    coordinates:'Camera points and boxes are normalized from top left. Label image coordinates use frame pixels. Wall inches are relative to center, Y up.',
+    throws:saved.map(r => 'throw-'+r.id+'/record.json')};
+  const entries = [{name:'session.json',blob:jsonBlob(manifest)}], descriptions = [], images = [];
+  let total = 22+zipCost(entries[0].name,entries[0].blob.size);
+  for (const {frames,collecting,...record} of saved) {
+    const corrected = record.label?.time ?? record.anchor;
+    const nearest = closestFrame({frames},record.anchor);
+    const description = {...record,frames:[]}, dir = 'throw-'+record.id+'/';
+    if (record.pick && frames[nearest]) {
+      description.pick = {...record.pick,frameIndex:nearest,image:{x:record.pick.x*frames[nearest].width,y:record.pick.y*frames[nearest].height}};
+    }
+    frames.forEach((frame,i) => {
+      const image = dir+'frame-'+i+'.jpg', meta = {...frameMetadata(frame),frameIndex:i,image};
+      description.frames.push(meta);
+      images.push({name:image,blob:frame.jpeg,meta,protected:i === nearest || i === record.label?.frameIndex,
+        distance:Math.min(Math.abs(frame.time-record.anchor),Math.abs(frame.time-corrected))});
+      total += zipCost(image,frame.jpeg.size);
+    });
+    const name = dir+'record.json', size = jsonBlob(description).size;
+    descriptions.push({name,description}); total += zipCost(name,size);
+  }
+  const limit = 50_000_000;
+  // Drop JPEGs farthest from either impact first. Preserve all candidate metadata whenever it fits.
+  images.sort((a,b) => Number(a.protected)-Number(b.protected) || b.distance-a.distance);
+  let count = images.length+descriptions.length+1;
+  for (const image of images) {
+    if (total <= limit && count <= 65535) break;
+    if (image.protected) break;
+    image.meta.image = null;
+    total -= zipCost(image.name,image.blob.size)+image.name.length-2;
+    count--;
+  }
+  if (total > limit) {
+    for (const image of images) {
+      if (image.protected || total <= limit) break;
+      if (!image.meta.candidates.length) continue;
+      const bytes = jsonBlob(image.meta.candidates).size;
+      image.meta.candidates = null;
+      total -= bytes-4;
+    }
+  }
+  for (const {name,description} of descriptions) entries.push({name,blob:jsonBlob(description)});
+  for (const {name,blob,meta} of images) if (meta.image) entries.push({name,blob});
+  if (entries.length > 65535 || entries.reduce((n,e) => n+zipCost(e.name,e.blob.size),22) > limit)
+    throw new Error('The session’s impact frames and timing data exceed the ZIP limit.');
+  const zip = await storeZip(entries,date);
+  const two = n => String(n).padStart(2,'0');
+  const stamp = date.getFullYear()+two(date.getMonth()+1)+two(date.getDate())+'-'+two(date.getHours())+two(date.getMinutes());
+  return new File([zip],'football-sim-throws-'+stamp+'.zip',{type:'application/zip'});
+}
+let exporting = false, prepared = null;
+function clearExport() {
+  const link = $('save-zip');
+  if (prepared) URL.revokeObjectURL(link.href);
+  prepared = null; link.removeAttribute('href'); link.hidden = $('share-ready').hidden = true;
+}
+async function shareExport() {
+  if (!prepared) return;
+  try { await navigator.share({files:[prepared],title:'Football simulator throws'}); }
+  catch (error) { if (error.name !== 'AbortError') $('save-zip').click(); }
+}
+$('share-ready').onclick = shareExport;
+$('export-throws').onclick = async () => {
+  clearExport(); exporting = true; $('export-throws').disabled = true;
+  $('export-status').textContent = 'Preparing session ZIP…';
+  try {
+    const file = await exportSession();
+    if (!$('review').open) return;
+    prepared = file;
+    const link = $('save-zip');
+    link.href = URL.createObjectURL(file); link.download = file.name; link.hidden = false;
+    $('export-status').textContent = file.name+' · '+(file.size/1e6).toFixed(1)+' MB';
+    if (navigator.share && navigator.canShare?.({files:[file]})) {
+      $('share-ready').hidden = false;
+      if (navigator.userActivation?.isActive !== false) await shareExport();
+    } else link.click();
+  } catch (error) { $('export-status').textContent = 'Export failed. '+error.message; }
+  finally { exporting = false; if ($('review').open) drawReview(); }
 };
 renderHits(); render();
 if (new URLSearchParams(location.search).get('mode') === 'projector') enterProjector(false);

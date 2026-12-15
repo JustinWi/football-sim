@@ -64,11 +64,13 @@ test('projector suppresses 400 ms after the latest display change and learns the
   analyze(frame(),0);
   analyze(frame(10),30);
   assert.ok(analyze(frame(16),60).ball); // A qualified track is in flight.
-  const empty = {ball:null,hit:null,track:[]};
-  assert.deepEqual(analyze(frame(40),100,100),empty);
-  assert.deepEqual(analyze(frame(50),499,100),empty);
-  assert.deepEqual(analyze(frame(55),500,480),empty);
-  assert.deepEqual(analyze(frame(68),879,480),empty);
+  const empty = {ball:null,hit:null,track:[],candidates:[]};
+  for (const [x,time,change] of [[40,100,100],[50,499,100],[55,500,480],[68,879,480]]) {
+    const {candidates,...result} = analyze(frame(x),time,change);
+    assert.deepEqual(result,{ball:null,hit:null,track:[]});
+    assert.ok(candidates.some(c => c.reason === 'projector settling'));
+    assert.ok(candidates.every(c => !c.accepted));
+  }
   assert.deepEqual(analyze(frame(55),880,480),empty);
   assert.deepEqual(analyze(frame(55),901,480),empty);
   // The reversal at 990 ms is confirmed two frames later, once the area window is complete.
@@ -119,12 +121,12 @@ test('1.5 second cooldown suppresses a second throw and allows a later one', () 
   tracker.update(null,1100);
   assert.equal(throwAt(tracker,1600).length,1);
 });
-test('sharp slowdown and disappearance use the last approach position', () => {
+test('sharp slowdown picks the velocity change and disappearance excludes the final point', () => {
   for (const ending of ['slow','missing']) {
     const tracker = createTracker();
     [.1,.15,.2].forEach((x,i) => assert.equal(tracker.update({x,y:.4},i*30),null));
     const hit = ending === 'slow' ? (tracker.update({x:.201,y:.4},90) ?? tracker.update({x:.202,y:.4},120)) : tracker.update(null,240);
-    assert.deepEqual(hit,{x:.2,y:.4,time:60});
+    assert.deepEqual(hit,ending === 'slow' ? {x:.2,y:.4,time:60} : {x:.15,y:.4,time:30});
   }
   const stationary = createTracker();
   for (const t of [0,30,60,90]) stationary.update({x:.5,y:.5},t);
@@ -132,7 +134,7 @@ test('sharp slowdown and disappearance use the last approach position', () => {
   const brief = createTracker();
   brief.update({x:.2,y:.4},0);
   brief.update({x:.23,y:.4},30);
-  assert.deepEqual(brief.update(null,200),{x:.23,y:.4,time:30});
+  assert.deepEqual(brief.update(null,200),{x:.2,y:.4,time:0});
 });
 
 const feed = (tracker, frames, start = 0, step = 33) =>
@@ -166,4 +168,53 @@ test('a repeated video frame is not read as a sudden stop', () => {
   const frames = [[.20,.50,.0040],[.26,.49,.0036],[.32,.485,.0032],[.38,.483,.0028],[.35,.49,.0030],[.33,.51,.0032],[.315,.55,.0034]];
   const hits = feed(createTracker(0),frames.flatMap(f => [f,f]),0,16.5);
   assert.deepEqual(hits,[{x:.38,y:.483,time:99}]);
+});
+
+test('bounce-only growth picks the first detection extrapolated one frame back', () => {
+  const tracker = createTracker();
+  const hits = feed(tracker,[[.52,.48,.002],[.56,.50,.0025],[.60,.53,.003],[.63,.60,.004]],100,20);
+  assert.equal(hits.length,1);
+  close(hits[0].x,.48); close(hits[0].y,.46); close(hits[0].time,80);
+  assert.equal(tracker.update(null,400),null);
+  assert.equal(tracker.hitTrack[0].time,100);
+});
+
+test('outbound motion through a calibrated wall edge can identify a bounce with constant area', () => {
+  const wall = square.map(p => ({x:.3+.4*p.x,y:.3+.4*p.y}));
+  const tracker = createTracker(0,homography(wall));
+  const [hit] = feed(tracker,[[.65,.5,.002],[.69,.5,.002],[.75,.5,.002]],100,20);
+  close(hit.x,.61); close(hit.time,80);
+});
+
+test('gradual growth extrapolates a single camera interval across a missed detection', () => {
+  const tracker = createTracker();
+  tracker.update(null,80);
+  tracker.update({x:.52,y:.5,area:.002},100);
+  tracker.update(null,120);
+  const hits = feed(tracker,[[.56,.5,.00205],[.59,.5,.00212],[.62,.5,.0023]],140,20);
+  assert.equal(hits.length,1);
+  close(hits[0].x,.5); close(hits[0].time,80);
+});
+
+test('a shrinking approach cannot choose its final smallest blob', () => {
+  const tracker = createTracker();
+  feed(tracker,[[.25,.5,.009],[.3,.5,.007],[.35,.5,.004],[.40,.5,.002]]);
+  assert.deepEqual(tracker.update(null,400),{x:.35,y:.5,time:66});
+});
+
+test('four-to-one streak tracks its leading end and retains rejected color candidates', () => {
+  const w = 100, h = 60, detect = createDetector(w,h,square,defaults,hue(255,100,5));
+  const frame = new Uint8ClampedArray(w*h*4);
+  detect(frame);
+  for (let y = 20; y < 24; y++) for (let x = 40; x < 56; x++) {
+    frame.set([255,100,5],4*(y*w+x)); frame.set([0,255,0],4*((y+12)*w+x));
+  }
+  const candidates = [], ball = detect(frame,{x:.3,y:.36},false,candidates);
+  close(ball.x,.555); close(ball.centroid.x,.48);
+  assert.equal(candidates.length,2);
+  assert.deepEqual(candidates.map(c => [c.accepted,c.reason]),[[true,null],[false,'hue']]);
+  assert.equal(candidates[0].hueScore,1);
+  assert.ok(candidates[1].hueScore < .5);
+  assert.deepEqual(candidates[0].box,[.4,20/h,.16,4/h]);
+  assert.equal(candidates[0].areaPixels,64);
 });

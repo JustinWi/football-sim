@@ -59,6 +59,8 @@
       <section id="cal-controls" class="panel" hidden>
         <div class="panel-title"><div class="heading"><svg><use href="#i-cal"/></svg><h2>Target corners</h2></div></div>
         <div class="panel-body"><p id="cal-guide" class="hint"></p><ol id="corner-list"></ol>
+        <label for="fill">Projector fill</label><select id="fill"><option value="16:9">16:9</option><option value="4:3">4:3</option></select>
+        <p class="hint">Hold the phone landscape (or folded) for a wider projection.</p>
         <button id="project-corners" class="secondary wide">Project corner markers</button>
         <button id="save-cal" class="primary wide">Save calibration</button><button id="reset-cal" class="plain wide">Reset corners</button></div>
       </section>
@@ -69,7 +71,13 @@
       <button class="primary next" id="next"><span>Continue to calibration</span><svg><use href="#i-arrow"/></svg></button>
       <section id="play-controls" class="panel" hidden><div class="panel-title"><div class="heading"><svg><use href="#i-sliders"/></svg><h2>Tracking</h2></div></div>
         <div class="panel-body"><p class="hint" id="play-guide"></p><button id="play-action" class="secondary wide"></button>
-        <label class="debug"><input type="checkbox" id="debug">Debug overlay</label></div></section>
+        <button id="missed" class="secondary wide" disabled>Missed throw</button>
+        <label class="debug"><input type="checkbox" id="debug">Debug overlay</label>
+        <div id="debug-tools" hidden><p class="hint" id="fps"></p><button id="review-open" class="secondary wide">Review throws</button></div></div></section>
+      <section id="lighting" class="panel" hidden><div class="panel-title"><h2>Lighting check</h2></div>
+        <div class="panel-body"><label>Target brightness <meter id="brightness" min="0" max="100"></meter> <output id="brightness-value">—</output></label>
+        <label>Ball contrast <meter id="contrast" min="0" max="100"></meter> <output id="contrast-value">—</output></label>
+        <p class="hint" id="light-hint"></p></div></section>
     </aside>
     <section id="play-target" class="panel" hidden><div class="panel-title"><div class="heading"><svg><use href="#i-target"/></svg><h2>Impact map</h2></div><span class="micro" id="map-size"></span></div><div class="map-wrap"><div class="target-map" id="map"><div class="bullseye"></div><div id="markers"></div></div></div>
       <div id="latest" class="hit-readout">Waiting for the first hit</div></section>
@@ -77,17 +85,42 @@
   </div>
   <p role="status" id="notice"></p>
 </main>
-<div id="corner-lights" hidden aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+<div id="corner-lights" class="projected-area frame-marks" hidden aria-hidden="true"><i></i><i></i><i></i><i></i></div>
 <section id="projector" hidden aria-label="Projected target">
+  <div class="projected-area">
   <svg id="projected-rings" preserveAspectRatio="none" aria-hidden="true"></svg>
   <div id="projected-markers" aria-hidden="true"></div>
+  <div class="frame-marks" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
   <div class="projection-distance"><span>From center</span><strong id="projected-distance">—</strong> <small>in</small><span id="projected-points"></span></div>
   <div class="projection-actions"><i id="tracking-dot" role="img" aria-label="No tracking frames"></i>
+    <button id="projector-missed" class="screen-button" disabled>Missed throw</button>
     <button id="setup-projection" class="screen-button" hidden>Set corners</button>
     <button id="expand-projector" class="screen-button" aria-label="Full screen" hidden><svg><use href="#i-expand"/></svg></button>
     <button id="exit-projector" class="screen-button">Exit</button></div>
   <dl class="projection-stats"><div><dt>Score</dt><dd id="projected-score">0</dd></div><div><dt>Throws</dt><dd id="projected-throws">0</dd></div><div><dt>Average distance</dt><dd><span id="projected-average">—</span> <small>in</small></dd></div></dl>
+  </div>
 </section>
+<dialog id="review" aria-labelledby="review-heading">
+  <div class="panel-title"><h2 id="review-heading">Throw review</h2><button id="review-close" class="secondary">Close</button></div>
+  <div class="panel-body"><label for="throw-select">Recorded throw</label><select id="throw-select"></select>
+    <p id="review-empty" class="hint">A hit or a missed throw saves the surrounding frames here.</p>
+    <div id="review-content" hidden>
+      <div class="review-image"><img id="review-image" alt="Recorded camera frame"><canvas id="review-overlay" aria-label="Tap to correct the impact"></canvas></div>
+      <div class="scrubber"><button id="prev-frame" class="secondary" aria-label="Previous frame">‹</button>
+        <input id="frame-index" aria-label="Recorded frame" type="range" min="0" value="0"><button id="next-frame" class="secondary" aria-label="Next frame">›</button></div>
+      <p id="frame-info" class="hint"></p>
+      <p class="hint">Green boxes passed detection. Grey boxes show the rejection reason. The orange ring marks the app’s pick.</p>
+      <div class="review-actions"><button id="correct" class="secondary" aria-pressed="false">Correct impact</button>
+        <button id="label-miss" class="secondary">No hit detected but there was one</button>
+        <button id="label-false" class="secondary">False hit</button></div>
+      <label id="snap-option" hidden><input type="checkbox" id="snap-track"> Select a track point and its frame</label>
+      <p id="label-info" role="status"></p>
+    </div>
+    <button id="export-throws" class="primary" disabled>Export throws</button>
+    <button id="share-ready" class="secondary" hidden>Share ZIP</button>
+    <a id="save-zip" hidden>Download ZIP</a><p id="export-status" role="status"></p>
+  </div>
+</dialog>
 <dialog id="settings"><form id="settings-form"><div class="panel-title"><h2>Settings</h2><button type="button" id="close-settings" class="icon-btn" aria-label="Close settings"><svg><use href="#i-x"/></svg></button></div>
   <div class="settings-body"><h3>Target dimensions</h3><div class="fields" id="dimensions"></div><h3>Ball detection</h3><div class="fields" id="thresholds"></div></div>
   <div class="dialog-actions"><button type="button" id="cancel-settings" class="secondary">Cancel</button><button class="primary">Save settings</button></div></form></dialog>

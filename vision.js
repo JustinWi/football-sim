@@ -67,12 +67,13 @@ export function hue(r, g, b) {
 }
 
 // Four-connected flood fill. Consume the reusable motion mask in place.
-export function components(mask, width, height, queue = new Int32Array(mask.length)) {
+export function components(mask, width, height, queue = new Int32Array(mask.length), visit) {
   const blobs = [];
   for (let seed = 0; seed < mask.length; seed++) {
     if (!mask[seed]) continue;
     let head = 0, n = 1, sx = 0, sy = 0, xx = 0, yy = 0, xy = 0;
     let left = width, right = 0, top = height, bottom = 0;
+    const region = mask[seed];
     queue[0] = seed;
     mask[seed] = 0;
     while (head < n) {
@@ -80,16 +81,19 @@ export function components(mask, width, height, queue = new Int32Array(mask.leng
       sx += x; sy += y; xx += x*x; yy += y*y; xy += x*y;
       left = Math.min(left,x); right = Math.max(right,x);
       top = Math.min(top,y); bottom = Math.max(bottom,y);
-      if (x && mask[p-1]) { mask[p-1] = 0; queue[n++] = p-1; }
-      if (x+1 < width && mask[p+1]) { mask[p+1] = 0; queue[n++] = p+1; }
-      if (y && mask[p-width]) { mask[p-width] = 0; queue[n++] = p-width; }
-      if (y+1 < height && mask[p+width]) { mask[p+width] = 0; queue[n++] = p+width; }
+      if (x && mask[p-1] === region) { mask[p-1] = 0; queue[n++] = p-1; }
+      if (x+1 < width && mask[p+1] === region) { mask[p+1] = 0; queue[n++] = p+1; }
+      if (y && mask[p-width] === region) { mask[p-width] = 0; queue[n++] = p-width; }
+      if (y+1 < height && mask[p+width] === region) { mask[p+width] = 0; queue[n++] = p+width; }
     }
     const x = sx/n, y = sy/n;
     const a = xx/n-x*x, b = yy/n-y*y, c = xy/n-x*y;
     const spread = Math.hypot(a-b, 2*c);
-    blobs.push({ x, y, area: n, left, right, top, bottom,
-      elongation: Math.sqrt((a+b+spread+0.16)/(a+b-spread+0.16)) });
+    const blob = { x, y, area: n, left, right, top, bottom,
+      angle: 0.5*Math.atan2(2*c,a-b),
+      elongation: Math.sqrt((a+b+spread+1/6)/(a+b-spread+1/6)) };
+    if (visit) visit(blob,queue,region);
+    else blobs.push(blob);
   }
   return blobs;
 }
@@ -97,16 +101,16 @@ export function components(mask, width, height, queue = new Int32Array(mask.leng
 export function createDetector(width, height, corners, settings = defaults, color = null, includeOutside = false) {
   const n = width*height, bg = new Float32Array(3*n);
   const mask = new Uint8Array(n), queue = new Int32Array(n), inside = new Uint8Array(n);
+  const hueAffinity = color === null ? null : new Float32Array(n);
   const matrix = homography(corners);
   let targetPixels = 0, ready = false;
   for (let i = 0; i < n; i++) {
     const p = project(matrix, { x: (i%width+0.5)/width, y: (Math.floor(i/width)+0.5)/height });
     if (p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1) { inside[i] = 1; targetPixels++; }
   }
-  return (rgba, previous = null, resetBackground = false) => {
+  return (rgba, previous = null, resetBackground = false, candidates = []) => {
     if (resetBackground) ready = false;
     for (let i = 0; i < n; i++) {
-      if (!includeOutside && !inside[i]) continue;
       const s = i*4, d = i*3;
       const r = rgba[s], g = rgba[s+1], b = rgba[s+2];
       const dr = r-bg[d], dg = g-bg[d+1], db = b-bg[d+2];
@@ -114,26 +118,52 @@ export function createDetector(width, height, corners, settings = defaults, colo
       const rate = ready ? settings.backgroundRate : 1;
       bg[d] += rate*dr; bg[d+1] += rate*dg; bg[d+2] += rate*db;
       if (!moving) continue;
-      if (color !== null) {
+      mask[i] = includeOutside || inside[i] ? 1 : 2;
+      if (hueAffinity) {
         const h = hue(r,g,b), delta = Math.abs(h-color);
-        if (h === null || Math.min(delta, 360-delta) > settings.hueTolerance) continue;
+        const degrees = Math.min(delta,360-delta);
+        hueAffinity[i] = h === null ? 0 : 1-degrees/180;
+        // Keep the sampled ball separate from touching motion of a different color.
+        if (h === null || degrees > settings.hueTolerance) mask[i] += 2;
       }
-      mask[i] = 1;
     }
     ready = true;
     let best = null, bestScore = -Infinity;
-    for (const blob of components(mask, width, height, queue)) {
-      const area = blob.area/targetPixels;
-      if (area < settings.minArea || area > settings.maxArea ||
-          blob.elongation < settings.minElongation || blob.elongation > settings.maxElongation) continue;
-      const x = (blob.x+0.5)/width, y = (blob.y+0.5)/height;
-      const score = previous ? Math.sqrt(area)/(0.025 + Math.hypot(x-previous.x, y-previous.y)) : area;
+    components(mask,width,height,queue,(blob,pixels,region) => {
+      const area = blob.area/Math.max(1,targetPixels);
+      const centroid = {x:(blob.x+.5)/width,y:(blob.y+.5)/height};
+      const box = [blob.left/width,blob.top/height,(blob.right-blob.left+1)/width,(blob.bottom-blob.top+1)/height];
+      const streak = blob.elongation >= 2.6;
+      const ax = Math.cos(blob.angle), ay = Math.sin(blob.angle);
+      let affinity = 0, lo = Infinity, hi = -Infinity;
+      for (let j = 0; j < blob.area; j++) {
+        const pixel = pixels[j];
+        if (hueAffinity) affinity += hueAffinity[pixel];
+        if (streak) {
+          const along = (pixel%width-blob.x)*ax + (Math.floor(pixel/width)-blob.y)*ay;
+          lo = Math.min(lo,along); hi = Math.max(hi,along);
+        }
+      }
+      const hueScore = hueAffinity ? affinity/blob.area : null;
+      const reason = region % 2 === 0 ? 'outside target' : area < settings.minArea ? 'too small' :
+        area > settings.maxArea ? 'too large' : blob.elongation < settings.minElongation ||
+        blob.elongation > settings.maxElongation+.00001 ? 'shape' : region > 2 ? 'hue' : null;
+      candidates.push({centroid,areaPixels:blob.area,area,box,hueScore,accepted:!reason,reason});
+      if (reason) return;
+      const prior = previous?.centroid ?? previous;
+      const dx = prior ? centroid.x-prior.x : 0, dy = prior ? centroid.y-prior.y : 0;
+      const score = prior ? Math.sqrt(area)/(.025 + Math.hypot(dx,dy)) : area;
       if (score > bestScore) {
         bestScore = score;
-        best = { x, y, area, box: [blob.left/width, blob.top/height,
-          (blob.right-blob.left+1)/width, (blob.bottom-blob.top+1)/height] };
+        best = {...centroid,centroid,area,box};
+        if (streak) {
+          const end = along => ({x:centroid.x+along*ax/width,y:centroid.y+along*ay/height});
+          best.ends = [end(lo),end(hi)];
+          const direction = dx*width*ax + dy*height*ay;
+          if (direction) Object.assign(best,best.ends[direction > 0 ? 1 : 0]);
+        }
       }
-    }
+    });
     return best;
   };
 }
@@ -142,13 +172,14 @@ export function createDetector(width, height, corners, settings = defaults, colo
 // The impact is the earliest abrupt change (turn over 60 degrees or a speed drop over 50%),
 // refined to the smallest blob within 2 frames: the ball is farthest from the camera at the wall.
 const turnCos = 0.5, speedDrop = 0.5, areaWindow = 2, fallWindow = 1000;
-export function createTracker(cooldown = defaults.cooldown) {
+export function createTracker(cooldown = defaults.cooldown, wallMatrix = [1,0,0,0,1,0,0,0]) {
   let track = [], lastHit = -Infinity, latched = false, qualified = false, candidate = null;
+  let hitTrack = [], firstEnds, firstTime, previousFrameTime, firstInterval;
   const sized = p => Number.isFinite(p.area);
   // Smallest area in [from, to]; ties go to the frame closest to `near`. Without areas, `near` wins.
   function smallest(from, to, near) {
-    let best = near;
-    for (let i = Math.max(0,from); i <= Math.min(track.length-1,to); i++) {
+    let best = Math.min(near,track.length-2);
+    for (let i = Math.max(0,from); i <= Math.min(track.length-2,to); i++) {
       const p = track[i], b = track[best];
       if (!sized(p)) continue;
       if (!sized(b) || p.area < b.area || (p.area === b.area && Math.abs(i-near) < Math.abs(best-near))) best = i;
@@ -159,19 +190,45 @@ export function createTracker(cooldown = defaults.cooldown) {
     latched = true; candidate = null;
     if (time-lastHit < cooldown*1000) return null;
     lastHit = time;
+    hitTrack = track.slice();
     return { x: point.x, y: point.y, time: point.time };
+  }
+  function outbound() {
+    const [first,second,third] = track;
+    if (!second || first.time !== firstTime) return null;
+    const start = project(wallMatrix,first);
+    const edge = p => Math.max(Math.abs(p.x-.5),Math.abs(p.y-.5));
+    if (edge(start) > .55) return null;
+    const growing = first.area > 0 && track.at(-1).area >= first.area*1.12 &&
+      track.every((p,i) => !i || p.area >= track[i-1].area*.98);
+    // Crossing the calibrated edge outwards also provides an observable departure cue.
+    const leavesWall = third && edge(project(wallMatrix,third)) > .55 &&
+      edge(project(wallMatrix,second)) > edge(start) && edge(project(wallMatrix,third)) > edge(project(wallMatrix,second)) &&
+      !(first.area > second.area || second.area > third.area);
+    if (!growing && !leavesWall) return null;
+    const elapsed = second.time-first.time;
+    const interval = Math.min(firstInterval || elapsed,elapsed), fraction = interval/Math.max(1,elapsed);
+    return {x:first.x-(second.x-first.x)*fraction,y:first.y-(second.y-first.y)*fraction,time:first.time-interval};
   }
   // A track that ends without an impact: the abrupt change if one was seen, else the smallest blob.
   function finish(time) {
     if (latched || !qualified) return null;
+    if (track.length === 2) {
+      const bounce = outbound();
+      if (bounce) return impact(bounce,time);
+    }
     const index = candidate ? track.indexOf(candidate) : -1;
     if (index >= 0) return impact(smallest(index-areaWindow,index+areaWindow,index),time);
     return impact(smallest(0,track.length-1,track.length-1),time);
   }
   return {
     get track() { return track; },
+    get hitTrack() { return hitTrack; },
     resetTrack() { track = []; latched = false; qualified = false; candidate = null; },
     update(point, time) {
+      const interval = time-previousFrameTime;
+      previousFrameTime = time;
+      if (track.length === 1 && !firstInterval) firstInterval = interval;
       const last = track.at(-1);
       let hit = null;
       if (last && (time-last.time > 150 || (point && Math.hypot(point.x-last.x,point.y-last.y) > 0.35))) {
@@ -181,17 +238,30 @@ export function createTracker(cooldown = defaults.cooldown) {
       if (!point) return hit;
       // A repeated video frame yields the identical blob; treating it as a stop would fake an impact.
       const previous = track.at(-1);
-      if (previous && point.x === previous.x && point.y === previous.y) return hit;
+      if (previous && point.x === previous.x && point.y === previous.y && (point.area ?? null) === previous.area) return hit;
       const current = { x: point.x, y: point.y, time, area: Number.isFinite(point.area) ? point.area : null };
+      if (point.ends) current.centroid = point.centroid;
+      if (!track.length) {
+        firstEnds = point.ends; firstTime = time;
+        firstInterval = interval > 0 && interval <= 150 ? interval : null;
+      }
       track.push(current);
       if (track.length > 40) track.shift();
       if (track.length === 2) {
+        if (firstEnds) {
+          const distance = p => Math.hypot(p.x-current.x,p.y-current.y);
+          Object.assign(track[0],distance(firstEnds[0]) < distance(firstEnds[1]) ? firstEnds[0] : firstEnds[1]);
+        }
         const dx = current.x-track[0].x, dy = current.y-track[0].y, distance = Math.hypot(dx,dy);
         qualified = distance >= 0.004 && distance/Math.max(1,time-track[0].time) >= 0.0001;
         // Downward motion just after an impact is the ball falling, not a new throw.
         if (time-lastHit < fallWindow && dy > Math.abs(dx)) latched = true;
       }
       if (latched) return hit;
+      if (track.length >= 3) {
+        const bounce = outbound();
+        if (bounce) return hit ?? impact(bounce,time);
+      }
       if (candidate) {
         const index = track.indexOf(candidate);
         if (index < 0 || track.length-1 >= index+areaWindow) return hit ?? finish(time);
@@ -215,23 +285,29 @@ export function createTracker(cooldown = defaults.cooldown) {
 
 export function createFrameAnalyzer(width, height, config) {
   const detect = createDetector(width, height, config.corners, config.settings, config.color, config.projector);
-  const tracker = createTracker(config.settings.cooldown);
+  const tracker = createTracker(config.settings.cooldown,homography(config.corners));
   let backgroundChange = null;
   return (rgba, time, displayChangedAt = null) => {
+    const candidates = [];
     if (displayChangedAt !== null && time < displayChangedAt + 400) {
-      return {ball:null, hit:null, track:[]};
+      detect(rgba,null,false,candidates);
+      for (const candidate of candidates) {
+        if (candidate.accepted) { candidate.accepted = false; candidate.reason = 'projector settling'; }
+      }
+      return {ball:null, hit:null, track:[], candidates};
     }
     const reset = displayChangedAt !== backgroundChange;
     if (reset) tracker.resetTrack();
     backgroundChange = displayChangedAt;
-    const ball = detect(rgba, tracker.track.at(-1), reset);
+    const previous = tracker.track.at(-1);
+    const ball = detect(rgba, previous && time-previous.time <= 150 ? previous : null,reset,candidates);
     const hit = tracker.update(ball, time);
-    return {ball, hit, track:tracker.track};
+    return {ball, hit, track:tracker.track, candidates,...(hit && {hitTrack:tracker.hitTrack})};
   };
 }
 
 if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScope) {
-  let config, analyze, context, size;
+  let config, analyze, context, size, delivery = Promise.resolve();
   self.onmessage = ({ data }) => {
     if (data.config) {
       config = data.config;
@@ -250,7 +326,14 @@ if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScop
         context.drawImage(frame,0,0,width,height);
         rgba = context.getImageData(0,0,width,height).data;
       }
-      self.postMessage({generation, displayChangedAt, ...analyze(rgba,time,displayChangedAt)});
+      const result = {generation,displayChangedAt,width,height,time,...analyze(rgba,time,displayChangedAt)};
+      result.track = result.track.slice();
+      const image = frame ? context.canvas.convertToBlob({type:'image/jpeg',quality:.68}) : data.jpeg;
+      // Encoding may finish out of order. Analysis and capture continue on every frame.
+      delivery = Promise.all([delivery,image]).then(([,jpeg]) => {
+        if (!jpeg) throw new Error('Could not encode the camera frame.');
+        self.postMessage({...result,jpeg});
+      }).catch(error => self.postMessage({generation,error:error.message}));
     } catch (error) {
       self.postMessage({ generation, error: error.message });
     } finally {
