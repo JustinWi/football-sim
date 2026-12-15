@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#141815">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./style.css">
+  <title>Fieldline | Football simulator</title>
+</head>
+<body>
+<svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
+  <symbol id="i-ball" viewBox="0 0 32 32"><path d="M4 25C2 12 11 3 27 5c2 15-8 24-23 20Z"/><path d="m10 21 12-11m-8 3 5 5m-2-8 5 5M5 16l9 9M18 5l9 9"/></symbol>
+  <symbol id="i-camera" viewBox="0 0 24 24"><path d="M3 7h4l2-3h6l2 3h4v13H3z"/><circle cx="12" cy="13" r="3.5"/></symbol>
+  <symbol id="i-cal" viewBox="0 0 24 24"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5M12 8v8m-4-4h8"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="m7 4 13 8-13 8z"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M3 7h8m4 0h6M3 17h3m4 0h11"/><circle cx="13" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h15m-6-6 6 6-6 6"/></symbol>
+  <symbol id="i-drop" viewBox="0 0 24 24"><path d="m6 14 9-9 4 4-9 9-5 1zM13 7l4 4m-1-7 2-2 4 4-2 2"/></symbol>
+  <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 1v4m0 14v4M1 12h4m14 0h4"/></symbol>
+  <symbol id="i-screen" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="m5 5 14 14M19 5 5 19"/></symbol>
+  <symbol id="i-expand" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5M4 15v5h5m11-5v5h-5"/></symbol>
+</defs></svg>
+<aside class="rail">
+  <div class="brand"><span class="brand-icon"><svg><use href="#i-ball"/></svg></span><div><strong>Fieldline</strong><small>Football simulator</small></div></div>
+  <div class="rail-label">Workspace</div>
+  <nav aria-label="Workspace">
+    <button data-view="camera" aria-current="page"><svg><use href="#i-camera"/></svg>Camera</button>
+    <button data-view="calibrate"><svg><use href="#i-cal"/></svg>Calibrate</button>
+    <button data-view="play"><svg><use href="#i-play"/></svg>Play</button>
+  </nav>
+  <div class="rail-foot"><svg><use href="#i-cal"/></svg><div>Calibration <small id="cal-state">Camera required</small></div></div>
+</aside>
+<main>
+  <header class="page-header"><div><h1 id="title">Camera setup</h1><p id="intro">Connect your camera and frame the entire target area.</p></div>
+    <button id="open-settings" class="secondary"><svg><use href="#i-sliders"/></svg>Settings</button></header>
+  <div class="layout">
+    <section class="panel feed">
+      <div class="panel-title"><div class="heading"><svg><use href="#i-camera"/></svg><h2>Camera feed</h2></div><span class="badge" id="live-state"><i></i>Offline</span></div>
+      <div id="stage" class="stage">
+        <video id="video" autoplay playsinline muted hidden></video>
+        <svg id="overlay" viewBox="0 0 1 1" preserveAspectRatio="none" aria-label="Camera calibration and tracking overlay"></svg>
+        <div class="reticle" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+        <div id="stage-guide" hidden></div>
+        <div id="standby" class="standby"><span class="lens"><svg><use href="#i-camera"/></svg></span><strong>Camera is offline</strong><p id="camera-help">Enable your camera to see the live feed.</p><button id="enable" class="primary"><svg><use href="#i-camera"/></svg>Enable camera</button></div>
+      </div>
+      <div class="feed-footer"><span><i id="signal"></i><span id="feed-label">Waiting for camera</span></span><span id="resolution">— × — PX</span></div>
+    </section>
+    <aside class="controls">
+      <section id="camera-controls" class="panel">
+        <div class="panel-title"><div class="heading"><svg><use href="#i-sliders"/></svg><h2>Camera controls</h2></div></div>
+        <div class="panel-body"><label for="source">Camera source</label><select id="source"><option value="">Default rear camera</option></select>
+          <div class="divider"></div><div class="label-row"><label>Ball color</label><span class="micro">Optional</span></div>
+          <p class="hint">Sample your ball’s color to improve tracking.</p>
+          <div class="sample-row"><button id="sample" class="secondary wide"><svg><use href="#i-drop"/></svg><span>Pick ball color</span></button><button id="clear-color" class="secondary" hidden aria-label="Clear sampled color">×</button></div>
+        </div>
+      </section>
+      <section id="cal-controls" class="panel" hidden>
+        <div class="panel-title"><div class="heading"><svg><use href="#i-cal"/></svg><h2>Target corners</h2></div></div>
+        <div class="panel-body"><p id="cal-guide" class="hint"></p><ol id="corner-list"></ol>
+        <button id="save-cal" class="primary wide">Save calibration</button><button id="reset-cal" class="plain wide">Reset corners</button></div>
+      </section>
+      <section id="target-info" class="panel">
+        <div class="panel-title"><div class="heading"><svg><use href="#i-screen"/></svg><h2>Target area</h2></div><button id="edit-size" class="text-btn">Edit</button></div>
+        <div class="dimension-preview"><div class="mini-target"><b></b></div><div><strong id="dims">80 × 51</strong><span>Width × height (in)</span></div></div>
+      </section>
+      <button class="primary next" id="next"><span>Continue to calibration</span><svg><use href="#i-arrow"/></svg></button>
+      <section id="play-controls" class="panel" hidden><div class="panel-title"><div class="heading"><svg><use href="#i-sliders"/></svg><h2>Tracking</h2></div></div>
+        <div class="panel-body"><p class="hint" id="play-guide"></p><button id="play-action" class="secondary wide"></button>
+        <label class="debug"><input type="checkbox" id="debug">Debug overlay</label></div></section>
+    </aside>
+    <section id="play-target" class="panel" hidden><div class="panel-title"><div class="heading"><svg><use href="#i-target"/></svg><h2>Impact map</h2></div><span class="micro" id="map-size"></span></div><div class="map-wrap"><div class="target-map" id="map"><div class="bullseye"></div><div id="markers"></div></div></div>
+      <div id="latest" class="hit-readout">Waiting for the first hit</div></section>
+    <section id="history" class="panel" hidden><div class="panel-title"><div class="heading"><svg><use href="#i-target"/></svg><h2>Recent hits</h2></div><span class="micro">Last 10</span></div><div id="hit-list"></div></section>
+  </div>
+  <p role="status" id="notice"></p>
+</main>
+<dialog id="settings"><form id="settings-form"><div class="panel-title"><h2>Settings</h2><button type="button" id="close-settings" class="icon-btn" aria-label="Close settings"><svg><use href="#i-x"/></svg></button></div>
+  <div class="settings-body"><h3>Target dimensions</h3><div class="fields" id="dimensions"></div><h3>Ball detection</h3><div class="fields" id="thresholds"></div></div>
+  <div class="dialog-actions"><button type="button" id="cancel-settings" class="secondary">Cancel</button><button class="primary">Save settings</button></div></form></dialog>
+<script type="module" src="./app.js"></script></body></html>
