@@ -5,11 +5,18 @@ import android.app.Activity
 import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.os.*
 import android.provider.MediaStore
 import android.util.Base64
 import android.view.View
+import android.view.SurfaceView
+import android.view.SurfaceHolder
+import android.view.Gravity
+import android.widget.FrameLayout
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
@@ -19,11 +26,13 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.OutputStream
+import java.util.concurrent.CountDownLatch
 import kotlin.math.*
 
 class MainActivity : Activity() {
     private val origin = "https://fieldline.invalid"
     private lateinit var web: WebView
+    private lateinit var previewView: SurfaceView
     private val thread = HandlerThread("Camera2 analysis")
     private lateinit var capture: Handler
     private lateinit var camera: CameraSource
@@ -44,7 +53,20 @@ class MainActivity : Activity() {
     private var openToken = -1
     private var foreground = false
     private var reconnect = false
-    @Volatile private var displayDegrees = 0
+    @Volatile private var displayRotation = 0
+    private fun currentRotation() = if (Build.VERSION.SDK_INT >= 30) display?.rotation ?: 0
+        else window.decorView.display?.rotation ?: 0
+    private fun updateDisplay(reconfigure: Boolean = false) {
+        val next = currentRotation()
+        if (next == displayRotation && !reconfigure) return
+        displayRotation = next
+        if (openToken >= 0 && foreground) emit("reconnect",true)
+    }
+    private val displays = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(id: Int) {}
+        override fun onDisplayRemoved(id: Int) {}
+        override fun onDisplayChanged(id: Int) { updateDisplay() }
+    }
     private var zipUri: Uri? = null
     private var zipStream: OutputStream? = null
 
@@ -56,15 +78,37 @@ class MainActivity : Activity() {
         // Session-only exports. Remove stale archives after process death.
         clipDir.listFiles()?.filter { it.extension == "raw" }?.forEach { it.delete() }
         store = FrameStore(File.createTempFile("throws-", ".raw",clipDir)) { emit("notice",it) }
-        displayDegrees = windowManager.defaultDisplay.rotation*90
-        camera = CameraSource(this,capture,{ displayDegrees },{ data ->
+        displayRotation = currentRotation()
+        camera = CameraSource(this,capture,{ displayRotation },{ data ->
             resetTracking()
+            val width = data.getInt("captureWidth")
+            val height = data.getInt("captureHeight")
+            runOnUiThread { previewView.holder.setFixedSize(width,height) }
             emit("ready",data.put("token",activeToken))
         },::onFrame,{ data,pixels,w,h ->
             lighting(data,pixels,w,h)
             emit("stats",data.put("token",activeToken))
-        },{ reason -> resetTracking(); emit("error",obj("token" to activeToken,"message" to reason)) })
+        },{ reason -> resetTracking(); emit("error",obj("token" to activeToken,"message" to reason)) },
+            { shown -> emit("preview",obj("token" to activeToken,"shown" to shown)) },
+            { result -> emit("throwTrack",result.put("token",activeToken)) })
         web = WebView(this)
+        web.setBackgroundColor(Color.TRANSPARENT)
+        previewView = SurfaceView(this).apply {
+            visibility = View.INVISIBLE
+            holder.setFormat(PixelFormat.RGBA_8888)
+            holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(holder: SurfaceHolder) {}
+                override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) {
+                    val surface = holder.surface
+                    capture.post { camera.setPreview(surface) }
+                }
+                override fun surfaceDestroyed(holder: SurfaceHolder) {
+                    // EGL must release the native window before SurfaceHolder takes it back.
+                    val detached = CountDownLatch(1)
+                    if (capture.post { camera.setPreview(null) { detached.countDown() } }) detached.await()
+                }
+            })
+        }
         web.settings.apply {
             javaScriptEnabled = true; domStorageEnabled = true
             allowFileAccess = false; allowContentAccess = false
@@ -96,11 +140,16 @@ class MainActivity : Activity() {
                 } catch (e: Exception) { response("text/plain",null,500) }
             }
         }
-        web.setOnApplyWindowInsetsListener { v,insets ->
+        val content = FrameLayout(this)
+        content.setBackgroundColor(Color.rgb(20,23,21))
+        content.addView(previewView,FrameLayout.LayoutParams(1,1,Gravity.TOP or Gravity.LEFT))
+        content.addView(web,FrameLayout.LayoutParams(-1,-1))
+        content.setOnApplyWindowInsetsListener { v,insets ->
             v.setPadding(insets.systemWindowInsetLeft,insets.systemWindowInsetTop,insets.systemWindowInsetRight,insets.systemWindowInsetBottom)
             insets
         }
-        setContentView(web)
+        setContentView(content)
+        getSystemService(DisplayManager::class.java)?.registerDisplayListener(displays,Handler(mainLooper))
         web.loadUrl("$origin/index.html")
     }
     private fun emit(name: String, value: Any) {
@@ -138,6 +187,7 @@ class MainActivity : Activity() {
             if (length == 2) data.put("first",track.first().json())
         }
         data.optJSONObject("hit")?.let {
+            data.put("firstSeen",engine.tracker.hitFirst)
             val wall = project(settings.getJSONArray("matrix").doubles(),Point(it.getDouble("x"),it.getDouble("y")))
             if (settings.optBoolean("projector") || (wall.x in 0.0..1.0 && wall.y in 0.0..1.0)) store.pin(it.getDouble("time"))
         }
@@ -161,6 +211,32 @@ class MainActivity : Activity() {
         }
     }
     private inner class Bridge {
+        @JavascriptInterface fun previewRect(left: Int, top: Int, width: Int, height: Int, corners: Boolean) {
+            runOnUiThread {
+                (previewView.parent as? FrameLayout)?.setBackgroundColor(if (corners) Color.rgb(16,19,41) else Color.rgb(20,23,21))
+                if (width <= 0 || height <= 0) {
+                    previewView.visibility = View.INVISIBLE
+                } else {
+                    val params = previewView.layoutParams as FrameLayout.LayoutParams
+                    if (params.width != width || params.height != height) {
+                        params.width = width; params.height = height; previewView.layoutParams = params
+                    }
+                    previewView.translationX = left.toFloat(); previewView.translationY = top.toFloat()
+                    previewView.visibility = View.VISIBLE
+                }
+            }
+        }
+        @JavascriptInterface fun throwTrack(token: Int, id: Int, anchor: Double, firstSeen: Double, live: String) { capture.post {
+            val settings = config
+            if (token == generation && settings != null) {
+                val points = JSONArray(live)
+                val samples = (0 until points.length()).map { i ->
+                    val p = points.getJSONObject(i)
+                    Sample(Point(p.getDouble("x"),p.getDouble("y")),p.getDouble("time"),null)
+                }
+                if (samples.isNotEmpty()) camera.refine(ThrowRequest(id,anchor,firstSeen,samples,settings,change),clockOffset)
+            }
+        } }
         @JavascriptInterface fun cameras() = try { camera.cameras().toString() } catch (e: Exception) { "[]" }
         @JavascriptInterface fun fullscreen(enabled: Boolean) { runOnUiThread {
             if (Build.VERSION.SDK_INT >= 30) {
@@ -251,7 +327,7 @@ class MainActivity : Activity() {
         }
     }
     override fun onResume() {
-        super.onResume(); foreground = true; web.onResume()
+        super.onResume(); displayRotation = currentRotation(); foreground = true; web.onResume()
         if (reconnect) { reconnect = false; emit("reconnect",true) }
     }
     override fun onStop() {
@@ -263,14 +339,13 @@ class MainActivity : Activity() {
     }
     override fun onConfigurationChanged(next: Configuration) {
         super.onConfigurationChanged(next)
-        val newDegrees = windowManager.defaultDisplay.rotation*90
-        if (newDegrees != displayDegrees) {
-            displayDegrees = newDegrees
-            if (openToken >= 0 && foreground) emit("reconnect",true)
-        }
+        // A fold may also change the logical camera's SENSOR_ORIENTATION at the same rotation.
+        updateDisplay(true)
     }
     override fun onDestroy() {
-        capture.post { camera.stop(); resetTracking(); store.close(); thread.quitSafely() }
+        getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(displays)
+        previewView.visibility = View.INVISIBLE
+        capture.post { camera.close(); resetTracking(); store.close(); thread.quitSafely() }
         finishZip(false); web.removeJavascriptInterface("FieldlineCamera"); web.destroy(); super.onDestroy()
     }
 }

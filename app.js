@@ -1,4 +1,4 @@
-import { calibrateCamera, defaults, homography, hue, inches, project, ringScores, scoreDistance, targetRadius, validQuad } from './vision.js';
+import { calibrateCamera, defaults, estimateSpeed, homography, hue, inches, project, ringScores, scoreDistance, targetRadius, validQuad } from './vision.js';
 
 const $ = id => document.getElementById(id);
 const video = $('video'), stage = $('stage'), overlay = $('overlay'), source = $('source');
@@ -20,6 +20,7 @@ const native = window.FieldlineCamera;
 const previewCanvas = $('native-preview');
 let nativeInfo = null, nativeStats = null, nativeTracking = false, nativeTrack = [];
 let nativeStart = null, previewTimer = null;
+let windowPreview = false, lastPreviewRect = '', previewLayoutFrame = 0, latestNativeThrow = null;
 const tracking = () => native ? nativeTracking : !!worker;
 if (native) fields.exposureUs = ['Exposure (µs)',50,33333,1];
 const storageKey = 'fieldline.v0.';
@@ -69,6 +70,40 @@ const isLive = () => native ? !!nativeInfo : !!stream && video.videoWidth > 0;
 const calibrationKey = () => 'calibration.' + cameraId;
 const sameAspect = ratio => Math.abs(aspect()/ratio - 1) < 0.015;
 
+function reportPreviewRect() {
+  previewLayoutFrame = 0;
+  const rect = stage.getBoundingClientRect(), viewport = window.visualViewport;
+  const scale = devicePixelRatio*(viewport?.scale ?? 1);
+  const px = x => Math.round((x-(viewport?.offsetLeft ?? 0))*scale);
+  const py = y => Math.round((y-(viewport?.offsetTop ?? 0))*scale);
+  const left = px(rect.left), top = py(rect.top);
+  const visible = nativeInfo && view !== 'play' && !document.hidden;
+  const bounds = visible ? [left,top,px(rect.right)-left,py(rect.bottom)-top] : [0,0,0,0];
+  const key = bounds.join() + presentation;
+  if (key !== lastPreviewRect) {
+    lastPreviewRect = key;
+    native.previewRect(...bounds,presentation === 'corners');
+  }
+}
+function schedulePreviewRect() {
+  if (!previewLayoutFrame) previewLayoutFrame = requestAnimationFrame(reportPreviewRect);
+}
+if (native) {
+  new ResizeObserver(schedulePreviewRect).observe(stage);
+  window.addEventListener('scroll',schedulePreviewRect,{capture:true,passive:true});
+  window.addEventListener('resize',schedulePreviewRect);
+  window.visualViewport?.addEventListener('resize',schedulePreviewRect);
+  window.visualViewport?.addEventListener('scroll',schedulePreviewRect);
+  document.addEventListener('visibilitychange',schedulePreviewRect);
+}
+function showNativePreview() {
+  const shown = nativeInfo && windowPreview && view !== 'play';
+  document.documentElement.classList.toggle('native-window',!!shown);
+  previewCanvas.hidden = !nativeInfo || shown;
+  $('resolution').textContent = nativeInfo ? (shown ? nativeInfo.captureWidth+' × '+nativeInfo.captureHeight :
+    nativeInfo.width+' × '+nativeInfo.height)+' PX' : '— × — PX';
+}
+
 function render() {
   document.documentElement.style.setProperty('--fill',fill === '4:3' ? 4/3 : 16/9);
   $('fill').value = fill;
@@ -98,6 +133,7 @@ function render() {
   $('resolution').textContent = live ? feedWidth()+' × '+feedHeight()+' PX' : '— × — PX';
   stage.style.aspectRatio = live ? String(aspect()) : '';
   stage.style.setProperty('--camera-aspect', live ? aspect() : 1.55);
+  if (native) { showNativePreview(); schedulePreviewRect(); }
   stage.classList.toggle('interactive', live && (cal || sampling));
   $('enable').disabled = busy;
   $('enable').lastChild.textContent = busy ? 'Connecting…' : 'Enable camera';
@@ -263,7 +299,7 @@ function disconnect(keepHistory = false) {
   stopTracking();
   if (native) {
     nativeStart?.reject(new Error('Camera request replaced.'));
-    nativeStart = null; nativeInfo = nativeStats = null; native.stop();
+    nativeStart = null; nativeInfo = nativeStats = latestNativeThrow = null; windowPreview = false; native.stop();
     clearTimeout(previewTimer);
   }
   for (const track of stream?.getTracks() || []) track.stop();
@@ -318,23 +354,24 @@ async function connect(device = source.value, resumeSession = false) {
     $('camera-help').textContent = message; announce(message); return false;
   } finally { if (token === requestId) { busy = false; render(); } }
 }
+async function readAnalysisImage(token) {
+  const {width,height} = nativeInfo;
+  try {
+    const response = await fetch('./preview',{cache:'no-store'});
+    if (!response.ok) return false;
+    const pixels = new Uint8ClampedArray(await response.arrayBuffer());
+    if (token !== requestId || pixels.length !== width*height*4) return false;
+    if (previewCanvas.width !== width || previewCanvas.height !== height) {
+      previewCanvas.width = width; previewCanvas.height = height;
+    }
+    previewCanvas.getContext('2d',{willReadFrequently:true}).putImageData(new ImageData(pixels,width,height),0,0);
+    return true;
+  } catch { /* A camera switch can invalidate a pending preview. */ }
+  return false;
+}
 async function refreshPreview(token) {
   if (token !== requestId || !nativeInfo) return;
-  if (presentation !== 'projector' && !document.hidden) {
-    const {width,height} = nativeInfo;
-    try {
-      const response = await fetch('./preview',{cache:'no-store'});
-      if (response.ok) {
-        const pixels = new Uint8ClampedArray(await response.arrayBuffer());
-        if (token === requestId && pixels.length === width*height*4) {
-          if (previewCanvas.width !== width || previewCanvas.height !== height) {
-            previewCanvas.width = width; previewCanvas.height = height;
-          }
-          previewCanvas.getContext('2d',{willReadFrequently:true}).putImageData(new ImageData(pixels,width,height),0,0);
-        }
-      }
-    } catch { /* A camera switch can invalidate a pending preview. */ }
-  }
+  if (presentation !== 'projector' && !document.hidden && (!windowPreview || view === 'play')) await readAnalysisImage(token);
   if (token === requestId && nativeInfo) previewTimer = setTimeout(() => refreshPreview(token),60);
 }
 if (native) window.fieldlineEvent = (name,data) => {
@@ -364,8 +401,26 @@ if (native) window.fieldlineEvent = (name,data) => {
     return;
   }
   if (data.token !== requestId) return;
+  if (name === 'preview') { windowPreview = data.shown; showNativePreview(); }
+  if (name === 'throwTrack') {
+    const record = records.find(r => r.id === data.id) ?? archived.find(r => r.id === data.id);
+    if (!record || !(data.fps >= 200) || data.track.length < 2) return;
+    record.track = data.track;
+    record.camera.throwFps = data.fps;
+    record.speed = estimateSpeed(record.track,record.anchor,record.calibration.intrinsics,record.settings.throwDistance,data.firstSeen);
+    record.speed.throwFps = data.fps;
+    const hit = hits.find(h => h.throwId === data.id);
+    if (hit) hit.speed = record.speed;
+    if (hit && hit === hits.at(-1)) {
+      renderSpeed($('latest-speed'),hit.speed);
+      if (presentation === 'projector') { renderSpeed($('projected-speed'),hit.speed); markDisplayChange(); }
+    }
+    if (latestNativeThrow?.id === data.id) { latestNativeThrow.fps = data.fps; updateLighting(); }
+    if (reviewing === record && $('review').open) drawReview();
+  }
   if (name === 'stats') { nativeStats = data; updateLighting(); }
   if (name === 'ready') {
+    latestNativeThrow = null;
     if (nativeStart) { nativeStart.resolve(data); nativeStart = null; }
     else {
       stopTracking(); nativeInfo = data; nativeStats = null; loadCalibration(); startTracking(); render();
@@ -397,7 +452,8 @@ function position(event) {
   const rect = overlay.getBoundingClientRect(), clamp = n => Math.max(0,Math.min(1,n));
   return { x:clamp((event.clientX-rect.left)/rect.width), y:clamp((event.clientY-rect.top)/rect.height) };
 }
-function pickColor(p) {
+async function pickColor(p) {
+  if (native && windowPreview && (!await readAnalysisImage(requestId) || !sampling)) return;
   const x = Math.min(feedWidth()-1,Math.floor(p.x*feedWidth()));
   const y = Math.min(feedHeight()-1,Math.floor(p.y*feedHeight()));
   sampleCanvas.width = sampleCanvas.height = 1;
@@ -522,6 +578,7 @@ function renderSpeed(container,speed) {
   tag.textContent = speed.confidence;
   tag.setAttribute('aria-label','Confidence '+speed.confidence);
   container.append('Experimental speed: '+value+' ',tag);
+  if (speed.throwFps >= 200) container.append(' · 240 fps throw');
 }
 function renderProjection() {
   const newest = hits.at(-1);
@@ -549,8 +606,14 @@ function recordHit(cameraPoint) {
   if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return;
   if (presentation !== 'projector' && (point.x < 0 || point.x > 1 || point.y < 0 || point.y > 1)) return;
   const measurement = inches(point,settings), score = scoreDistance(measurement.distance,settings);
-  freezeThrow('hit',cameraPoint.time,{...cameraPoint,wall:measurement},result.hitTrack,result.speed);
+  const record = freezeThrow('hit',cameraPoint.time,{...cameraPoint,wall:measurement},result.hitTrack,result.speed);
   lastImpact = cameraPoint; hits.push({point,...measurement,score,speed:result.speed,id:++hitCount});
+  if (native && record) {
+    hits.at(-1).throwId = record.id;
+    latestNativeThrow = {id:record.id};
+    native.throwTrack(generation,record.id,record.anchor,result.firstSeen,JSON.stringify(result.hitTrack));
+    updateLighting();
+  }
   totalScore += score; totalDistance += measurement.distance;
   if (hits.length > 10) hits.shift();
   renderHits();
@@ -730,7 +793,7 @@ function captureFrame(data) {
     if (!record.collecting) continue;
     if (time >= record.anchor-1500 && time <= record.anchor+1000) {
       record.frames.push(frame);
-      if (record.pick && data.track.some(p => p.time === record.track.at(-1)?.time)) {
+      if (record.pick && !record.camera.throwFps && data.track.some(p => p.time === record.track.at(-1)?.time)) {
         for (const p of data.track) if (p.time > record.track.at(-1).time) record.track.push(p);
       } else if (!record.pick && ball) record.track.push({x:ball.x,y:ball.y,time,position3D:ball.position3D});
     }
@@ -765,6 +828,7 @@ function freezeThrow(trigger,anchor,pick = null,track = [],speed = null) {
   records.push(record);
   archiveOlderThrows();
   if ($('review').open) updateReviewList();
+  return record;
 }
 function archiveOlderThrows() {
   while (records.length > 20 && !records[0].collecting) {
@@ -799,9 +863,10 @@ function updateLighting() {
   if (nativeInfo) {
     const s = nativeStats;
     const exposure = s?.exposureUs ? (s.exposureUs/1000).toFixed(2)+' ms' : '—';
-    $('fps').textContent = nativeInfo.mode+' '+nativeInfo.low+(nativeInfo.low === nativeInfo.fps ? '' : '–'+nativeInfo.fps)+
-      ' fps · Measured '+(s?.measured?.toFixed(1) ?? '—')+' fps · Exposure '+exposure+
-      (s?.manual ? ' (manual)' : ' (auto)')+' · ISO '+(s?.iso ?? '—')+' · Dropped '+(s?.estimatedDrops ? '≈' : '')+(s?.dropped ?? '—');
+    const live = s?.measured > 0 ? Math.round(s.measured)+' fps live' : 'Measuring live fps…';
+    const speed = latestNativeThrow?.fps >= 200 ? ' · 240 fps throw ('+Math.round(latestNativeThrow.fps)+' measured)' : '';
+    $('fps').textContent = live+speed+' · Exposure '+exposure+
+      (s?.manual ? ' (manual)' : ' (auto)')+' · ISO '+(s?.iso ?? '—');
     $('native-status').textContent = $('fps').textContent;
   }
   const calibrated = validQuad(corners);

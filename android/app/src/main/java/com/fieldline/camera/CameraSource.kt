@@ -9,11 +9,17 @@ import android.hardware.camera2.CameraCharacteristics as C
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureRequest as R
 import android.os.Handler
+import android.os.Build
 import android.os.SystemClock
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.util.Range
+import android.view.Surface
 import java.util.concurrent.Executor
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.RejectedExecutionException
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.roundToInt
@@ -25,13 +31,19 @@ internal fun clockMs() = SystemClock.elapsedRealtimeNanos()/1e6
 internal class CameraSource(context: Context, private val handler: Handler,
     private val rotation: () -> Int, private val ready: (JSONObject) -> Unit,
     private val frame: (Double,Int,Int,ByteArray) -> Unit,
-    private val stats: (JSONObject,ByteArray,Int,Int) -> Unit, private val error: (String) -> Unit) {
+    private val stats: (JSONObject,ByteArray,Int,Int) -> Unit, private val error: (String) -> Unit,
+    private val previewState: (Boolean) -> Unit, private val refined: (JSONObject) -> Unit) {
     private val manager = requireNotNull(context.getSystemService(CameraManager::class.java))
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var gl: GlFrames? = null
+    private var previewWindow: Surface? = null
+    private var encoder: ThrowEncoder? = null
+    private var orientation = FrameOrientation(0,false)
+    private var sensorOffsetMs = 0.0
+    private val decoder = ThreadPoolExecutor(1,1,0L,TimeUnit.MILLISECONDS,ArrayBlockingQueue<Runnable>(2))
     private var epoch = 0
-    private var attempt = 0
+    @Volatile private var attempt = 0
     private lateinit var info: CameraCharacteristics
     private var probePlan = ModeProbe(emptyList())
     private var requestedUs = 1000
@@ -95,16 +107,56 @@ internal class CameraSource(context: Context, private val handler: Handler,
     private fun clearSession() {
         attempt++
         session?.close(); session = null
+        encoder?.close(); encoder = null
         gl?.close(); gl = null; producing = false
+        decoder.queue.clear()
     }
     fun stop() { epoch++; clearSession(); device?.close(); device = null }
-    private fun probe(reason: String) {
+    fun close() { stop(); decoder.shutdownNow() }
+    fun setPreview(surface: Surface?, detached: () -> Unit = {}) {
+        previewWindow = surface
+        gl?.setPreview(surface,detached) ?: detached()
+    }
+    fun refine(request: ThrowRequest, clockOffset: Double) {
+        val source = encoder ?: return
+        val output = gl ?: return
+        val width = output.width
+        val height = output.height
+        val liveOffset = sensorOffsetMs + clockOffset
+        val liveUs = request.live.map { ((it.time-liveOffset)*1000).roundToLong() }
+        val sleepUs = if (Build.VERSION.SDK_INT < 33) (SystemClock.elapsedRealtimeNanos()-System.nanoTime())/1000 else 0L
+        val end = ((request.anchor-liveOffset)*1000).roundToLong()
+        val start = end-3_000_000
+        val axes = orientation
+        val token = attempt
+        val deadline = clockMs()+500
+        fun snapshot() {
+            if (attempt != token) return
+            val shift = source.clockShiftUs(liveUs,sleepUs)
+            val window = shift?.let { source.window(start-it,end-it) }
+            if (window == null || shift == null) {
+                if (clockMs() < deadline) handler.postDelayed({ snapshot() },20)
+                return
+            }
+            try {
+                decoder.execute {
+                    try {
+                        val result = decodeThrow(window,request,liveOffset+shift/1000.0,axes,width,height) { attempt == token }
+                        if (result != null) handler.post { if (attempt == token) refined(result) }
+                    } catch (e: Exception) { android.util.Log.w("Fieldline","Throw decode failed",e) }
+                }
+            } catch (_: RejectedExecutionException) { /* Keep the live estimate under load. */ }
+        }
+        snapshot()
+    }
+    private fun probe(reason: String, previewOnly: Mode? = null) {
         clearSession()
         val d = device ?: return
-        val mode = probePlan.next() ?: return fail(reason)
+        val mode = previewOnly ?: probePlan.next() ?: return fail(reason)
         val current = attempt
         val front = info[C.LENS_FACING] == C.LENS_FACING_FRONT
-        val degrees = (requireNotNull(info[C.SENSOR_ORIENTATION]) + (if (front) 1 else -1)*rotation()+360)%360
+        orientation = FrameOrientation.fromDisplay(requireNotNull(info[C.SENSOR_ORIENTATION]),rotation(),front)
+        val dual = previewOnly == null && !probePlan.retryBest && mode.highSpeed && mode.fps == 240
         transfers = TransferCount()
         var previous = 0L; var first = 0L; var count = 0; var estimatedDrops = 0L; var offset = 0.0
         var lastArrival = clockMs()
@@ -112,14 +164,16 @@ internal class CameraSource(context: Context, private val handler: Handler,
         var retrying = false
         autoExposure = 0; autoIso = 0; manual = false; manualRejected = false
         sensorExposure = null; sensorIso = null
-        fun retry(message: String) { handler.post { if (current == attempt) probe(message) } }
+        fun retry(message: String) { handler.post { if (current == attempt) probe(message,if (dual) mode else null) } }
         try {
-            val output = GlFrames(mode,degrees,front,handler,{ ns,w,h,pixels ->
+            if (dual) encoder = ThrowEncoder(mode,::retry)
+            val output = GlFrames(mode,orientation,handler,{ ns,w,h,pixels ->
                 if (current == attempt && !retrying) {
                     lastArrival = clockMs()
                     transfers.delivered(ns)
                     if (!producing) {
                         producing = true; first = ns; offset = lastArrival-ns/1e6
+                        sensorOffsetMs = offset
                     } else {
                         count++
                         val interval = (ns-previous)/1e9
@@ -128,14 +182,20 @@ internal class CameraSource(context: Context, private val handler: Handler,
                     previous = ns
                     if (!announced && (!mode.highSpeed || probePlan.retryBest || ns-first >= 750_000_000)) {
                         val measured = if (count == 0) 0.0 else count*1e9/(ns-first)
-                        // A configured high-speed preview can still deliver only display-rate buffers.
-                        if (!probePlan.accepts(measured)) {
+                        // Each surface has its own cadence. Let the codec warm up before probing it.
+                        val accepted = if (dual) {
+                            val encodedRate = requireNotNull(encoder).measuredFps()
+                            if (encodedRate < 200 && ns-first < 2_000_000_000) return@GlFrames
+                            encodedRate >= 200
+                        } else probePlan.accepts(measured)
+                        if (!accepted) {
                             retrying = true
                             retry("High-speed output is rate limited")
                         } else {
                             announced = true
-                            ready(obj("id" to d.id,"rotation" to degrees,"width" to w,"height" to h,
-                                "captureWidth" to mode.width,"captureHeight" to mode.height,
+                            ready(obj("id" to d.id,"rotation" to orientation.degrees,"width" to w,"height" to h,
+                                "captureWidth" to orientation.uprightWidth(mode.width,mode.height),
+                                "captureHeight" to orientation.uprightHeight(mode.width,mode.height),
                                 "mode" to if (mode.highSpeed) "High-speed" else "Regular",
                                 "fps" to mode.fps,"low" to mode.low))
                         }
@@ -148,8 +208,9 @@ internal class CameraSource(context: Context, private val handler: Handler,
                         count = 0; first = ns
                     }
                 }
-            }, { retry(it.message ?: "Frame failed") })
+            }, { retry(it.message ?: "Frame failed") },previewState)
             gl = output
+            output.setPreview(previewWindow)
             val state = object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
                     if (current != attempt) { s.close(); return }
@@ -159,7 +220,15 @@ internal class CameraSource(context: Context, private val handler: Handler,
                 override fun onConfigureFailed(s: CameraCaptureSession) { s.close(); retry("Camera rejected the output configuration") }
             }
             val type = if (mode.highSpeed) SessionConfiguration.SESSION_HIGH_SPEED else SessionConfiguration.SESSION_REGULAR
-            val sessionConfig = SessionConfiguration(type,listOf(OutputConfiguration(output.surface)),Executor { handler.post(it) },state)
+            val outputs = listOfNotNull(output.surface,encoder?.surface).map {
+                OutputConfiguration(it).apply {
+                    if (dual && Build.VERSION.SDK_INT >= 33) {
+                        setTimestampBase(OutputConfiguration.TIMESTAMP_BASE_SENSOR)
+                        setMirrorMode(OutputConfiguration.MIRROR_MODE_NONE)
+                    }
+                }
+            }
+            val sessionConfig = SessionConfiguration(type,outputs,Executor { handler.post(it) },state)
             // Some devices select the sensor operating mode during stream configuration.
             sessionConfig.sessionParameters = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                 set(R.CONTROL_AE_TARGET_FPS_RANGE,Range(mode.low,mode.fps))
@@ -193,6 +262,11 @@ internal class CameraSource(context: Context, private val handler: Handler,
         val s = session ?: return
         val builder = requireNotNull(device).createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
         builder.addTarget(requireNotNull(gl).surface)
+        encoder?.surface?.let { builder.addTarget(it) }
+        if (Build.VERSION.SDK_INT >= 31 &&
+            info[C.SCALER_AVAILABLE_ROTATE_AND_CROP_MODES]?.contains(R.SCALER_ROTATE_AND_CROP_NONE) == true) {
+            builder.set(R.SCALER_ROTATE_AND_CROP,R.SCALER_ROTATE_AND_CROP_NONE)
+        }
         builder.set(R.CONTROL_AE_TARGET_FPS_RANGE,Range(mode.low,mode.fps))
         if (manual) {
             val duration = 1_000_000_000L/mode.fps

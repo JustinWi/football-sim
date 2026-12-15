@@ -8,9 +8,10 @@ internal fun captureModes(highSpeed: List<Mode>, ranges: List<Pair<Int,Int>>, si
         sizes.filter { it.minimumNs == 0L || it.minimumNs <= 1_000_000_000.0/high*1.02 }
             .map { Mode(false,it.width,it.height,low,high) }
     }
-    // Fixed FPS prevents AE from slowing down. Smaller advertised outputs reduce transfer cost.
+    // Prefer a sharp 720p-class stream at each rate, then minimize the full-resolution GPU cost.
     val order = compareByDescending<Mode> { it.fps }.thenByDescending { it.low }
-        .thenBy { if (it.width >= 320) 0 else 1 }.thenBy { it.width.toLong()*it.height }
+        .thenBy { if (minOf(it.width,it.height) >= 720) 0 else 1 }
+        .thenBy { if (minOf(it.width,it.height) >= 720) it.width.toLong()*it.height else -it.width.toLong()*it.height }
     return (fast.sortedWith(order) + normal.sortedWith(order)).distinct()
 }
 

@@ -42,9 +42,13 @@ class CaptureModesTest {
         transfers.delivered(60); transfers.capture(60,103)
         assertEquals(1L,transfers.dropped)
     }
-    @Test fun regularOnlyCameraUsesActualMaximumAndSmallestViableSize() {
+    @Test fun regularOnlyCameraUsesActualMaximum() {
         assertEquals(Mode(false,640,480,60,60),captureModes(emptyList(),ranges,listOf(slow,small)).first())
         assertEquals(Mode(false,1280,720,30,30),captureModes(emptyList(),ranges,listOf(slow)).first())
         assertTrue(captureModes(emptyList(),emptyList(),emptyList()).isEmpty())
+    }
+    @Test fun regularPreviewPrefers720pAtTheSameDeliveryRate() {
+        val sizes = listOf(StreamSize(1920,1080,16_666_667),small,StreamSize(1280,720,16_666_667))
+        assertEquals(Mode(false,1280,720,60,60),captureModes(emptyList(),ranges,sizes).first())
     }
 }
