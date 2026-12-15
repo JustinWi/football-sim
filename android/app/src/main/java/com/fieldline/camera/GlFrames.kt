@@ -2,6 +2,7 @@ package com.fieldline.camera
 
 import android.graphics.SurfaceTexture
 import android.opengl.EGL14.*
+import android.opengl.EGL15.EGL_OPENGL_ES3_BIT
 import android.opengl.EGLConfig
 import android.opengl.GLES11Ext.GL_TEXTURE_EXTERNAL_OES
 import android.opengl.GLES20.*
@@ -22,6 +23,7 @@ internal class GlFrames(mode: Mode, orientation: FrameOrientation, handler: Hand
     private var context = EGL_NO_CONTEXT
     private var buffer = EGL_NO_SURFACE
     private var preview: PreviewWindow? = null
+    private var readback: PixelReadback? = null
     private val capture = handler
     private val uprightW = orientation.uprightWidth(mode.width, mode.height)
     private val uprightH = orientation.uprightHeight(mode.width, mode.height)
@@ -29,17 +31,22 @@ internal class GlFrames(mode: Mode, orientation: FrameOrientation, handler: Hand
     private var closed = false
 
     init {
-        val scale = minOf(1.0,320.0/maxOf(uprightW,uprightH))
+        val analysisEdge = when {
+            mode.fps >= 240 -> 224.0
+            mode.fps >= 120 -> 256.0
+            else -> 320.0
+        }
+        val scale = minOf(1.0,analysisEdge/maxOf(uprightW,uprightH))
         width = (uprightW*scale).roundToInt().coerceAtLeast(1)
         height = (uprightH*scale).roundToInt().coerceAtLeast(1)
         try {
             check(eglInitialize(display,IntArray(1),0,IntArray(1),0)) { "EGL initialization failed" }
             val configs = arrayOfNulls<EGLConfig>(1)
-            val attributes = intArrayOf(EGL_SURFACE_TYPE,EGL_PBUFFER_BIT or EGL_WINDOW_BIT,EGL_RENDERABLE_TYPE,EGL_OPENGL_ES2_BIT,
+            val attributes = intArrayOf(EGL_SURFACE_TYPE,EGL_PBUFFER_BIT or EGL_WINDOW_BIT,EGL_RENDERABLE_TYPE,EGL_OPENGL_ES3_BIT,
                 EGL_RED_SIZE,8,EGL_GREEN_SIZE,8,EGL_BLUE_SIZE,8,EGL_ALPHA_SIZE,8,EGL_NONE)
             check(eglChooseConfig(display,attributes,0,configs,0,1,IntArray(1),0) && configs[0] != null)
             val config = requireNotNull(configs[0])
-            context = eglCreateContext(display,configs[0],EGL_NO_CONTEXT,intArrayOf(EGL_CONTEXT_CLIENT_VERSION,2,EGL_NONE),0)
+            context = eglCreateContext(display,configs[0],EGL_NO_CONTEXT,intArrayOf(EGL_CONTEXT_CLIENT_VERSION,3,EGL_NONE),0)
             buffer = eglCreatePbufferSurface(display,configs[0],intArrayOf(EGL_WIDTH,width,EGL_HEIGHT,height,EGL_NONE),0)
             check(eglMakeCurrent(display,buffer,buffer,context))
             val program = glCreateProgram()
@@ -58,10 +65,8 @@ internal class GlFrames(mode: Mode, orientation: FrameOrientation, handler: Hand
             glGetProgramiv(program,GL_LINK_STATUS,status,0)
             check(status[0] != 0) { glGetProgramInfoLog(program) }
             glUseProgram(program)
-            fun floats(values: FloatArray) = ByteBuffer.allocateDirect(4*values.size).order(ByteOrder.nativeOrder())
-                .asFloatBuffer().apply { put(values); position(0) }
-            val positions = floats(floatArrayOf(-1f,-1f,1f,-1f,-1f,1f,1f,1f))
-            val screenPositions = floats(floatArrayOf(-1f,1f,1f,1f,-1f,-1f,1f,-1f))
+            val positions = floatArrayOf(-1f,-1f,1f,-1f,-1f,1f,1f,1f)
+            val screenPositions = floatArrayOf(-1f,1f,1f,1f,-1f,-1f,1f,-1f)
             val coords = FloatArray(8)
             // Readback row zero is our top row. Invert the sensor rotation before sampling the OES texture.
             for (i in 0..3) {
@@ -69,9 +74,17 @@ internal class GlFrames(mode: Mode, orientation: FrameOrientation, handler: Hand
                 coords[2*i] = orientation.sensorX(x,y).toFloat()
                 coords[2*i+1] = orientation.sensorY(x,y).toFloat()
             }
-            val uv = floats(coords)
+            val positionBytes = positions.size*4
+            val vertexBytes = (positions.size+screenPositions.size+coords.size)*4
+            val vertices = ByteBuffer.allocateDirect(vertexBytes).order(ByteOrder.nativeOrder()).asFloatBuffer()
+            vertices.put(positions).put(screenPositions).put(coords).position(0)
+            val vertexBuffer = IntArray(1)
+            glGenBuffers(1,vertexBuffer,0)
+            glBindBuffer(GL_ARRAY_BUFFER,vertexBuffer[0])
+            glBufferData(GL_ARRAY_BUFFER,vertices.capacity()*4,vertices,GL_STATIC_DRAW)
             val posLoc = glGetAttribLocation(program,"p"); val uvLoc = glGetAttribLocation(program,"uv")
             glEnableVertexAttribArray(posLoc); glEnableVertexAttribArray(uvLoc)
+            glVertexAttribPointer(uvLoc,2,GL_FLOAT,false,0,positionBytes*2)
             val crop = glGetUniformLocation(program,"crop")
             val id = IntArray(1); glGenTextures(1,id,0)
             glBindTexture(GL_TEXTURE_EXTERNAL_OES,id[0])
@@ -82,10 +95,11 @@ internal class GlFrames(mode: Mode, orientation: FrameOrientation, handler: Hand
             val input = SurfaceTexture(id[0])
             texture = input
             input.setDefaultBufferSize(mode.width,mode.height)
-            val read = ByteBuffer.allocateDirect(width*height*4)
-            val rgba = ByteArray(read.capacity())
+            val pipeline = PixelReadback(width,height,onFrame)
+            readback = pipeline
             val transform = FloatArray(16)
             var last = Long.MIN_VALUE
+            var lastPreview = 0L
             val presenter = PreviewWindow(display,config,context,uprightW,uprightH) { shown ->
                 capture.post { if (!closed) onPreview(shown) }
             }
@@ -103,21 +117,18 @@ internal class GlFrames(mode: Mode, orientation: FrameOrientation, handler: Hand
                         val dy = transform[1] + transform[5]
                         glUniform4f(crop, transform[12]+minOf(0f,dx), transform[13]+minOf(0f,dy),
                             kotlin.math.abs(dx), kotlin.math.abs(dy))
-                        glVertexAttribPointer(uvLoc,2,GL_FLOAT,false,0,uv)
-                        val present = presenter.beginFrame()
+                        val present = time-lastPreview >= 16_000_000 && presenter.beginFrame()
                         if (present) {
-                            glVertexAttribPointer(posLoc,2,GL_FLOAT,false,0,screenPositions)
+                            lastPreview = time
+                            glVertexAttribPointer(posLoc,2,GL_FLOAT,false,0,positionBytes)
                             glDrawArrays(GL_TRIANGLE_STRIP,0,4)
                             glBindFramebuffer(GL_FRAMEBUFFER,0)
+                            presenter.present()
                         }
                         glViewport(0,0,width,height)
-                        glVertexAttribPointer(posLoc,2,GL_FLOAT,false,0,positions)
+                        glVertexAttribPointer(posLoc,2,GL_FLOAT,false,0,0)
                         glDrawArrays(GL_TRIANGLE_STRIP,0,4)
-                        read.clear(); glReadPixels(0,0,width,height,GL_RGBA,GL_UNSIGNED_BYTE,read)
-                        check(glGetError() == GL_NO_ERROR) { "GPU frame read failed" }
-                        read.rewind(); read.get(rgba)
-                        if (present) { glFinish(); presenter.present() }
-                        onFrame(time,width,height,rgba)
+                        pipeline.submit(time)
                     }
                 } catch (e: Exception) { onError(e) }
             },handler)
@@ -132,6 +143,7 @@ internal class GlFrames(mode: Mode, orientation: FrameOrientation, handler: Hand
         texture?.setOnFrameAvailableListener(null); texture?.release()
         if (display != EGL_NO_DISPLAY) {
             preview?.close()
+            readback?.close()
             if (preview != null) onPreview(false)
             eglMakeCurrent(display,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT)
             if (buffer != EGL_NO_SURFACE) eglDestroySurface(display,buffer)

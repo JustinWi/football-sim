@@ -19,6 +19,8 @@ const fields = {
 const native = window.FieldlineCamera;
 const previewCanvas = $('native-preview');
 let nativeInfo = null, nativeStats = null, nativeTracking = false, nativeTrack = [];
+let cameraProfiles = [], sourceExplicit = false;
+const cameraReadings = new Map();
 let nativeStart = null, previewTimer = null;
 let windowPreview = false, lastPreviewRect = '', previewLayoutFrame = 0, latestNativeThrow = null;
 const tracking = () => native ? nativeTracking : !!worker;
@@ -36,7 +38,12 @@ function announce(message = '') { $('notice').textContent = message; }
 const areaScale = key => key.endsWith('Area') ? 100 : 1;
 const settings = { ...defaults, ...(native && {exposureUs:1000}) };
 const stored = read('settings', {});
-const fieldGroups = {width:'dimensions',height:'dimensions',throwDistance:'speed-settings',foamDiameter:'speed-settings'};
+if (native) {
+  settings.manualExposure = stored.manualExposure === true;
+  $('native-camera-settings').hidden = false;
+}
+const exposureRequest = () => settings.manualExposure ? settings.exposureUs : 0;
+const fieldGroups = {exposureUs:'exposure-settings',width:'dimensions',height:'dimensions',throwDistance:'speed-settings',foamDiameter:'speed-settings'};
 if ([...$('ball-type').options].some(option => option.value === stored.ballType)) settings.ballType = stored.ballType;
 for (const [key, [label, min, max, step]] of Object.entries(fields)) {
   const value = stored[key];
@@ -257,11 +264,35 @@ document.addEventListener('keydown',event => {
 });
 window.addEventListener('resize',markDisplayChange);
 
-async function listCameras(selected = cameraId) {
+function renderCameraDiagnostics() {
+  const panel = $('camera-diagnostics');
+  if (!native || !panel.open || !$('settings').open) return;
+  const rate = fps => Number.isFinite(fps) ? fps.toFixed(1) : '—';
+  const rows = cameraProfiles.map(c => {
+    const reading = cameraReadings.get(c.id);
+    const row = document.createElement('pre');
+    row.textContent = [
+      `${c.label} · ID ${c.id} · ${c.facing} · ${c.type} · ${c.focal ? c.focal+' mm' : '—'}`,
+      'High-speed  '+(c.highSpeed || '—'),
+      'AE ranges   '+(c.ae || '—'),
+      'Preferred   '+(c.preferred ?? '—'),
+      ...(reading?.probes ? ['Probed      '+reading.probes] : []),
+      'Chosen      '+(reading?.chosen ?? '—'),
+      `${c.id === nativeInfo?.id ? 'Live' : 'Last'}        Sensor ${rate(reading?.sensorFps)} fps · Pipeline ${rate(reading?.measured)} fps`
+    ].join('\n');
+    return row;
+  });
+  $('camera-rows').replaceChildren(...rows);
+}
+$('camera-diagnostics').ontoggle = renderCameraDiagnostics;
+
+async function listCameras(selected = native ? nativeInfo?.id ?? source.value : cameraId) {
   if (native) {
-    const options = JSON.parse(native.cameras()).map(c => new Option(c.label,c.id));
-    source.replaceChildren(new Option('Default rear camera',''),...options);
-    source.value = selected;
+    cameraProfiles = JSON.parse(native.cameras());
+    source.replaceChildren(...cameraProfiles.map(c => new Option(c.label,c.id)));
+    source.value = cameraProfiles.some(c => c.id === selected) ? selected :
+      cameraProfiles.find(c => c.best)?.id ?? cameraProfiles[0]?.id ?? '';
+    renderCameraDiagnostics();
     return;
   }
   const devices = await navigator.mediaDevices?.enumerateDevices();
@@ -301,13 +332,14 @@ function disconnect(keepHistory = false) {
     nativeStart?.reject(new Error('Camera request replaced.'));
     nativeStart = null; nativeInfo = nativeStats = latestNativeThrow = null; windowPreview = false; native.stop();
     clearTimeout(previewTimer);
+    renderCameraDiagnostics();
   }
   for (const track of stream?.getTracks() || []) track.stop();
   stream = null; video.srcObject = null; cameraId = ''; matrix = null;
   corners = []; savedAspect = 0; sessionCalibration = null; sampling = false; dragging = null;
   if (!keepHistory) clearHits();
 }
-async function connect(device = source.value, resumeSession = false) {
+async function connect(device = native && !sourceExplicit ? '' : source.value, resumeSession = false) {
   const token = ++requestId;
   const oldCamera = cameraId, wasTracking = tracking();
   disconnect(resumeSession); busy = true; render(); announce();
@@ -315,7 +347,7 @@ async function connect(device = source.value, resumeSession = false) {
     if (native) {
       const info = await new Promise((resolve,reject) => {
         nativeStart = {resolve,reject};
-        native.start(token,device,settings.exposureUs,performance.now());
+        native.start(token,device,exposureRequest(),performance.now());
       });
       if (token !== requestId) return false;
       nativeInfo = info;
@@ -418,8 +450,13 @@ if (native) window.fieldlineEvent = (name,data) => {
     if (latestNativeThrow?.id === data.id) { latestNativeThrow.fps = data.fps; updateLighting(); }
     if (reviewing === record && $('review').open) drawReview();
   }
-  if (name === 'stats') { nativeStats = data; updateLighting(); }
+  if (name === 'stats') {
+    nativeStats = data;
+    if (nativeInfo) cameraReadings.set(nativeInfo.id,{...data,chosen:nativeInfo.chosen,probes:nativeInfo.probes});
+    renderCameraDiagnostics(); updateLighting();
+  }
   if (name === 'ready') {
+    cameraReadings.set(data.id,{chosen:data.chosen,probes:data.probes});
     latestNativeThrow = null;
     if (nativeStart) { nativeStart.resolve(data); nativeStart = null; }
     else {
@@ -432,7 +469,7 @@ if (native) window.fieldlineEvent = (name,data) => {
   }
 };
 $('enable').onclick = () => connect();
-source.onchange = () => connect(source.value);
+source.onchange = () => { sourceExplicit = true; connect(source.value); };
 navigator.mediaDevices?.addEventListener('devicechange',() => listCameras().catch(() => {}));
 listCameras().catch(() => {});
 video.addEventListener('resize',() => {
@@ -741,6 +778,10 @@ function toggleFoamDiameter() {
   input.disabled = input.parentElement.hidden = $('ball-type').value !== 'foam';
 }
 $('ball-type').onchange = toggleFoamDiameter;
+function toggleExposure() {
+  $('setting-exposureUs').disabled = $('exposure-mode').value !== 'manual';
+}
+$('exposure-mode').onchange = toggleExposure;
 function openSettings() {
   for (const key of Object.keys(fields)) {
     const input = $('setting-'+key);
@@ -748,7 +789,12 @@ function openSettings() {
   }
   $('ball-type').value = settings.ballType;
   toggleFoamDiameter();
+  if (native) {
+    $('exposure-mode').value = settings.manualExposure ? 'manual' : 'auto';
+    toggleExposure();
+  }
   $('settings').showModal();
+  renderCameraDiagnostics();
 }
 $('open-settings').onclick = $('edit-size').onclick = openSettings;
 $('close-settings').onclick = $('cancel-settings').onclick = () => $('settings').close();
@@ -771,8 +817,9 @@ $('settings-form').onsubmit = event => {
   const resume = tracking();
   stopTracking();
   if (settings.width !== next.width || settings.height !== next.height) clearHits();
+  if (native) next.manualExposure = $('exposure-mode').value === 'manual';
   Object.assign(settings,next); write('settings',settings);
-  native?.exposure(settings.exposureUs);
+  native?.exposure(exposureRequest());
   if (isLive() && matrix && sessionCalibration) sessionCalibration = refreshCalibration(sessionCalibration);
   $('settings').close(); if (resume) startTracking();
   render(); announce('Settings saved.');

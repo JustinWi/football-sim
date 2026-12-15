@@ -187,3 +187,8 @@ body[data-presentation=projector] .stage video{position:fixed;left:0;top:0;width
 .scrubber,.review-actions{display:flex;gap:8px;align-items:center;margin:10px 0}
 .scrubber input{flex:1;min-width:0;accent-color:var(--lime)}
 .review-actions{flex-wrap:wrap}
+
+#native-camera-settings{margin-top:20px}
+#camera-diagnostics{margin-top:18px;font-family:monospace}
+#camera-diagnostics summary{cursor:pointer}
+#camera-rows pre{white-space:pre-wrap;overflow-wrap:anywhere;border-top:1px solid var(--edge);padding-top:10px;line-height:1.5}

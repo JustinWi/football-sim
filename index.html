@@ -131,6 +131,12 @@
         <option value="softball">Softball · 3.8 in</option><option value="foam">Foam ball · custom</option>
       </select></label></div>
     <p class="hint">For speed, measure the wall rectangle and calibrate from an angle with the start of the throw in view.</p>
-    <h3>Ball detection</h3><div class="fields" id="thresholds"></div></div>
+    <h3>Ball detection</h3><div class="fields" id="thresholds"></div>
+    <section id="native-camera-settings" hidden><h3>Camera exposure</h3>
+      <div class="fields" id="exposure-settings"><label>Exposure mode<select id="exposure-mode">
+        <option value="auto">Auto</option><option value="manual">Manual (regular session)</option>
+      </select></label></div>
+      <details id="camera-diagnostics"><summary>Camera diagnostics</summary><div id="camera-rows"></div></details>
+    </section></div>
   <div class="dialog-actions"><button type="button" id="cancel-settings" class="secondary">Cancel</button><button class="primary">Save settings</button></div></form></dialog>
 <script type="module" src="./app.js"></script></body></html>

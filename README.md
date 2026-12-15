@@ -21,12 +21,13 @@ For Android, publish this folder at the root of a GitHub Pages site or project s
 - Rotate or unfold the phone. The image should stay upright, and a calibration tap should land on the feature you touched.
 - After a detected throw, look for **240 fps throw** beside the speed when the decoded window measures at least 200 fps. **Play → Debug overlay** also shows the live rate.
 
-On cameras that support both high-speed outputs, Fieldline tracks the live preview and keeps about three seconds of H.264 in memory. A detected throw triggers a second pass over the encoded frames using the same ball detector and calibration. If the camera rejects the encoder or the throw has too few usable frames, the live estimate stays on screen.
+Fieldline opens the fastest advertised rear camera and favors Main on a tie. It measures candidate configurations on that camera. At 120 or 240 fps it tries a dedicated preview first. If the preview is throttled, it can decode the recording stream into the live tracker. At 240 fps the recording paths keep about three seconds of H.264 in memory for a second pass over a detected throw. If the camera rejects the encoder or the throw has too few usable frames, the live estimate stays on screen.
 
 | Reading | Meaning |
 | --- | --- |
 | fps live | Distinct camera buffers read back per second. In Play with tracking active, each delivered buffer runs through the Kotlin detector. |
-| Exposure and ISO | Sensor-reported exposure duration and gain. **1.00 ms** is 1/1000 s. Adjust **Settings → Exposure (µs)** for regular cameras with manual sensor controls. Fieldline meters the scene, then raises ISO as needed within the sensor limits. Camera2 constrained high-speed sessions enforce auto exposure. A dash means the driver has yet to report the value. |
+| Settings → Camera diagnostics | Advertised sizes and ranges, preferred and chosen modes, sensor fps from capture timestamps, and fps delivered to the analysis pipeline. Inactive cameras retain their last reading for the session. |
+| Exposure and ISO | Sensor-reported exposure duration and gain. **1.00 ms** is 1/1000 s. Auto exposure uses the chosen AE range. A fixed range limits the exposure to one frame period. For a shorter shutter on a regular camera with manual sensor controls, choose **Settings → Camera exposure → Manual** and set **Exposure (µs)**. Camera2 constrained high-speed sessions enforce auto exposure. A dash means the driver has yet to report the value. |
 | Brightness / contrast | Average target brightness and color difference from the sampled ball. Set four corners to restrict the reading to the wall. |
 
 **Review throws** and **Missed throw** use the same controls as the web app. During tracking the phone keeps about two seconds of downscaled pixels in memory. A mark saves up to 1.5 seconds before and one second after the impact or tap in app-private temporary storage. Review encodes the requested frame as JPEG. **Export throws** saves the session ZIP to **Downloads**. Export before closing the app to keep a session.

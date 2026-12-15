@@ -5,6 +5,13 @@ import android.opengl.EGLConfig
 import android.opengl.EGLContext
 import android.opengl.EGLDisplay
 import android.opengl.GLES20.*
+import android.opengl.GLES30.GL_SYNC_GPU_COMMANDS_COMPLETE
+import android.opengl.GLES30.GL_TIMEOUT_EXPIRED
+import android.opengl.GLES30.GL_WAIT_FAILED
+import android.opengl.GLES30.glClientWaitSync
+import android.opengl.GLES30.glDeleteSync
+import android.opengl.GLES30.glFenceSync
+import android.opengl.GLES30.glWaitSync
 import android.os.Handler
 import android.os.HandlerThread
 import android.view.Surface
@@ -32,11 +39,22 @@ internal class PreviewWindow(private val display: EGLDisplay, private val config
         put(floatArrayOf(-1f,-1f,1f,-1f,-1f,1f,1f,1f)); position(0)
     }
 
-    // Capture-context resources. The producer finishes GPU writes before posting present().
+    // Hand off the shared texture in both directions across the two context queues.
+    @Volatile private var releaseFence = 0L
     private val texture = IntArray(1)
     private val framebuffer = IntArray(1)
     fun beginFrame(): Boolean {
         if (!available || !inUse.compareAndSet(false,true)) return false
+        if (releaseFence != 0L) {
+            val status = glClientWaitSync(releaseFence,0,0L)
+            if (status == GL_TIMEOUT_EXPIRED) {
+                inUse.set(false)
+                return false
+            }
+            check(status != GL_WAIT_FAILED) { "Preview fence failed" }
+            glDeleteSync(releaseFence)
+            releaseFence = 0
+        }
         if (framebuffer[0] == 0) {
             glGenTextures(1,texture,0)
             glBindTexture(GL_TEXTURE_2D,texture[0])
@@ -59,18 +77,22 @@ internal class PreviewWindow(private val display: EGLDisplay, private val config
     }
 
     fun present() {
+        val ready = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0)
+        glFlush()
         worker.post {
             try {
                 if (window != EGL_NO_SURFACE && available) {
+                    glWaitSync(ready,0,-1L)
+                    glDeleteSync(ready)
                     glViewport(0,0,width,height)
                     glBindTexture(GL_TEXTURE_2D,texture[0])
-                    glVertexAttribPointer(position,2,GL_FLOAT,false,0,quad)
                     glDrawArrays(GL_TRIANGLE_STRIP,0,4)
-                    glFinish() // Finish reading the shared texture before handing it back.
+                    releaseFence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0)
+                    glFlush()
                     if (eglSwapBuffers(display,window)) {
                         if (!shown) { shown = true; state(true) }
                     } else detach()
-                }
+                } else releaseFence = ready
             } finally { inUse.set(false) }
         }
     }
@@ -82,7 +104,7 @@ internal class PreviewWindow(private val display: EGLDisplay, private val config
                 detach()
                 if (surface?.isValid == true) {
                     if (context == EGL_NO_CONTEXT) {
-                        context = eglCreateContext(display,config,shared,intArrayOf(EGL_CONTEXT_CLIENT_VERSION,2,EGL_NONE),0)
+                        context = eglCreateContext(display,config,shared,intArrayOf(EGL_CONTEXT_CLIENT_VERSION,3,EGL_NONE),0)
                     }
                     window = eglCreateWindowSurface(display,config,surface,intArrayOf(EGL_NONE),0)
                     if (window != EGL_NO_SURFACE && eglMakeCurrent(display,window,window,context)) {
@@ -113,6 +135,11 @@ internal class PreviewWindow(private val display: EGLDisplay, private val config
         check(status[0] != 0) { glGetProgramInfoLog(program) }
         glUseProgram(program)
         position = glGetAttribLocation(program,"p")
+        val buffer = IntArray(1)
+        glGenBuffers(1,buffer,0)
+        glBindBuffer(GL_ARRAY_BUFFER,buffer[0])
+        glBufferData(GL_ARRAY_BUFFER,quad.capacity()*4,quad,GL_STATIC_DRAW)
+        glVertexAttribPointer(position,2,GL_FLOAT,false,0,0)
         glEnableVertexAttribArray(position)
     }
 
@@ -136,5 +163,6 @@ internal class PreviewWindow(private val display: EGLDisplay, private val config
             } finally { done.countDown(); thread.quitSafely() }
         }
         done.await()
+        if (releaseFence != 0L) glDeleteSync(releaseFence)
     }
 }

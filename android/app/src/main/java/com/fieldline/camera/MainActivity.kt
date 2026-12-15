@@ -257,7 +257,7 @@ class MainActivity : Activity() {
                 val start = Runnable {
                     if (openToken == token) capture.post {
                         activeToken = token; clockOffset = offset; resetTracking(); preview = null
-                        camera.start(id,us.coerceIn(50,33333))
+                        camera.start(id,if (us <= 0) 0 else us.coerceIn(50,33333))
                     }
                 }
                 if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
