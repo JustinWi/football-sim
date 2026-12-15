@@ -4,7 +4,9 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.*
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraCharacteristics as C
+import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureRequest as R
 import android.os.Handler
 import android.os.SystemClock
