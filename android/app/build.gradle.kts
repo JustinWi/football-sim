@@ -23,10 +23,11 @@ android {
         versionCode = 1
         versionName = "1.0"
     }
-    sourceSets["main"].assets.srcDir(webAssets)
-    sourceSets["test"].resources.srcDir(parityVectors)
+    sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/webAssets").get().asFile)
+    sourceSets["test"].resources.srcDir(layout.buildDirectory.dir("generated/testVectors").get().asFile)
 }
 tasks.named("preBuild") { dependsOn(webAssets) }
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Assets") }.configureEach { dependsOn(webAssets) }
 tasks.matching { it.name.endsWith("UnitTestJavaRes") }.configureEach { dependsOn(parityVectors) }
 dependencies {
     testImplementation("junit:junit:4.13.2")
