@@ -16,6 +16,18 @@ export function roundThrow() {
   });
   return {w,h,config:{settings:defaults,corners:square,camera},frames};
 }
+function interruptedThrow() {
+  const {w,h,config,frames} = roundThrow();
+  const panel = frames[3].rgba.slice(), busy = frames[3].rgba.slice();
+  panel.fill(255,0,4*w*30);
+  for (const x of [20,40,60,80,100]) {
+    for (let y = 20; y < 24; y++) busy.fill(255,4*(y*w+x),4*(y*w+x+4));
+  }
+  const start = frames.slice(0,3);
+  // Interrupt two moving tracks, then let the full approach and reversal play out.
+  const sequence = [...start,{rgba:panel},...start,{rgba:busy},...frames.slice(1)];
+  return {w,h,config,frames:sequence.map(({rgba},i) => ({rgba,time:i*30}))};
+}
 function streaks(projector) {
   const w = 100, h = 60;
   const corners = square.map(({x,y}) => ({x:.18+.67*x,y:.1+.8*y}));
@@ -52,7 +64,7 @@ export function visionVectors() {
   const approach = [[0,.20,.5,.005],[30,.26,.5,.004],[60,.32,.5,.003],[90,.38,.5,.0025],
     [120,.39,.5,.002],[150,.395,.5,.0024],[180,.40,.5,.003],[350]];
   const repeat = [0,600,1800].flatMap(start => approach.map(([t,...p]) => [t+start,...p]));
-  return {scenes:[roundThrow(),streaks(false),streaks(true)].map(exportScenario),tracks:[
+  return {scenes:[roundThrow(),streaks(false),streaks(true),interruptedThrow()].map(exportScenario),tracks:[
     trackVector('minimum area around slowdown, cooldown and rearm',repeat),
     trackVector('duplicate and disappearance',[[0,.1,.5],[25,.15,.5],[30,.15,.5],[60,.2,.5],[230]]),
     trackVector('outbound growth across missing frame',[[80],[100,.52,.5,.002],[120],[140,.56,.5,.00205],

@@ -200,6 +200,7 @@ export function createDetector(width, height, corners, settings = defaults, colo
   }
   return (rgba, previous = null, resetBackground = false, candidates = []) => {
     if (resetBackground) ready = false;
+    let changed = 0;
     for (let i = 0; i < n; i++) {
       const s = i*4, d = i*3;
       const r = rgba[s], g = rgba[s+1], b = rgba[s+2];
@@ -208,6 +209,7 @@ export function createDetector(width, height, corners, settings = defaults, colo
       const rate = ready ? settings.backgroundRate : 1;
       bg[d] += rate*dr; bg[d+1] += rate*dg; bg[d+2] += rate*db;
       if (!moving) continue;
+      changed += inside[i];
       mask[i] = includeOutside || inside[i] ? 1 : 2;
       if (hueAffinity) {
         const h = hue(r,g,b), delta = Math.abs(h-color);
@@ -218,6 +220,14 @@ export function createDetector(width, height, corners, settings = defaults, colo
       }
     }
     ready = true;
+    const sceneChanged = changed > sceneShare*targetPixels;
+    if (sceneChanged) {
+      for (let i = 0; i < n; i++) {
+        for (let c = 0; c < 3; c++) bg[3*i+c] = rgba[4*i+c];
+      }
+    }
+    const firstCandidate = candidates.length;
+    let accepted = 0;
     let best = null, bestScore = -Infinity;
     components(mask,width,height,queue,(blob,pixels,region) => {
       const area = blob.area/Math.max(1,targetPixels);
@@ -237,11 +247,12 @@ export function createDetector(width, height, corners, settings = defaults, colo
       const hueScore = hueAffinity ? affinity/blob.area : null;
       const reason = region % 2 === 0 ? 'outside target' : area < settings.minArea ? 'too small' :
         area > settings.maxArea ? 'too large' : blob.elongation < settings.minElongation ||
-        blob.elongation > settings.maxElongation+.00001 ? 'shape' : region > 2 ? 'hue' : null;
+        blob.elongation > settings.maxElongation+.00001 ? 'shape' : region > 2 ? 'hue' : sceneChanged ? 'scene change' : null;
       const minorAxisPx = blob.minorAxisPx;
       const position3D = reason ? null : ballPosition(centroid,minorAxisPx,diameter,width,camera);
       candidates.push({centroid,areaPixels:blob.area,area,box,hueScore,accepted:!reason,reason,minorAxisPx,position3D});
       if (reason) return;
+      accepted++;
       const prior = previous?.centroid ?? previous;
       const dx = prior ? centroid.x-prior.x : 0, dy = prior ? centroid.y-prior.y : 0;
       const score = prior ? Math.sqrt(area)/(.025 + Math.hypot(dx,dy)) : area;
@@ -256,9 +267,20 @@ export function createDetector(width, height, corners, settings = defaults, colo
         }
       }
     });
+    if (accepted > maxBlobs) {
+      for (let i = firstCandidate; i < candidates.length; i++) {
+        if (candidates[i].accepted) {
+          candidates[i].accepted = false;
+          candidates[i].reason = 'scene change';
+        }
+      }
+      return null;
+    }
     return best;
   };
 }
+
+const sceneShare = 0.15, maxBlobs = 3;
 
 // Track normalized camera positions, with timestamps in milliseconds.
 // The impact is the earliest abrupt change (turn over 60 degrees or a speed drop over 50%),
@@ -396,6 +418,7 @@ export function createFrameAnalyzer(width, height, config) {
     backgroundChange = displayChangedAt;
     const previous = tracker.track.at(-1);
     const ball = detect(rgba, previous && time-previous.time <= 150 ? previous : null,reset,candidates);
+    if (!ball && candidates.some(c => c.reason === 'scene change')) tracker.resetTrack();
     const hit = tracker.update(ball, time);
     return {ball, hit, track:tracker.track, candidates,...(hit && {hitTrack:tracker.hitTrack,
       speed:estimateSpeed(tracker.hitTrack,hit.time,config.camera,config.settings.throwDistance,tracker.hitFirstTime)})};

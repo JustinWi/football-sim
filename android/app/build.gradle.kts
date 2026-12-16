@@ -20,8 +20,8 @@ android {
         applicationId = "com.fieldline.camera"
         minSdk = 29
         targetSdk = 37
-        versionCode = 4
-        versionName = "1.3"
+        versionCode = 5
+        versionName = "1.4"
     }
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/webAssets").get().asFile)
     sourceSets["test"].resources.srcDir(layout.buildDirectory.dir("generated/testVectors").get().asFile)

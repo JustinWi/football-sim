@@ -45,6 +45,9 @@ internal data class Ball(val point: Point, val centroid: Point, val area: Double
 }
 private fun xyzJson(p: DoubleArray) = obj("x" to p[0], "y" to p[1], "z" to p[2])
 
+private const val sceneShare = 0.15
+private const val maxBlobs = 3
+
 internal class Detector(val w: Int, val h: Int, config: JSONObject) {
     private val settings = config.getJSONObject("settings")
     private val matrix = config.getJSONArray("matrix").doubles()
@@ -76,6 +79,7 @@ internal class Detector(val w: Int, val h: Int, config: JSONObject) {
     fun detect(rgba: ByteArray, prior: Point?, reset: Boolean, candidates: MutableList<Candidate>): Ball? {
         val learn = !ready || reset
         val rate = if (learn) 1.0 else blend
+        var changed = 0
         for (i in 0 until n) {
             val s = i*4
             val r = rgba[s].toInt() and 255
@@ -89,6 +93,7 @@ internal class Detector(val w: Int, val h: Int, config: JSONObject) {
             background[d+1] = (background[d+1]+rate*dg).toFloat()
             background[d+2] = (background[d+2]+rate*db).toFloat()
             if (learn || maxOf(abs(dr),abs(dg),abs(db)) < threshold) continue
+            if (inside[i]) changed++
             var region = if (projector || inside[i]) 1 else 2
             if (affinity != null) {
                 val hue = hue(r,g,b)
@@ -100,6 +105,14 @@ internal class Detector(val w: Int, val h: Int, config: JSONObject) {
             mask[i] = region.toByte()
         }
         ready = true
+        val sceneChanged = changed > sceneShare*targetPixels
+        if (sceneChanged) {
+            for (i in 0 until n) {
+                for (c in 0 until 3) background[3*i+c] = (rgba[4*i+c].toInt() and 255).toFloat()
+            }
+        }
+        val firstCandidate = candidates.size
+        var accepted = 0
         var best: Ball? = null
         var bestScore = Double.NEGATIVE_INFINITY
         for (seed in mask.indices) {
@@ -134,6 +147,7 @@ internal class Detector(val w: Int, val h: Int, config: JSONObject) {
                 area > maxArea -> "too large"
                 elongation < minElongation || elongation > maxElongation+.00001 -> "shape"
                 region > 2 -> "hue"
+                sceneChanged -> "scene change"
                 else -> null
             }
             val centroid = Point((cx+.5)/w,(cy+.5)/h)
@@ -148,6 +162,7 @@ internal class Detector(val w: Int, val h: Int, config: JSONObject) {
             candidates.add(Candidate(centroid,count,area,box,if (affinity == null) null else hueSum/count,
                 reason,minor,xyz))
             if (reason != null) continue
+            accepted++
             val score = if (prior == null) area else sqrt(area)/(.025+centroid.distance(prior))
             if (score <= bestScore) continue
             bestScore = score
@@ -170,6 +185,12 @@ internal class Detector(val w: Int, val h: Int, config: JSONObject) {
                 }
             }
             best = Ball(point,centroid,area,box,minor,xyz,ends)
+        }
+        if (accepted > maxBlobs) {
+            for (i in firstCandidate until candidates.size) {
+                if (candidates[i].reason == null) candidates[i].reason = "scene change"
+            }
+            return null
         }
         return best
     }
@@ -337,6 +358,7 @@ internal class Analyzer(w: Int, h: Int, private val config: JSONObject) {
         backgroundChange = change
         val last = tracker.track.lastOrNull()?.takeIf { time-it.time <= 150 }
         val ball = detector.detect(pixels,last?.centroid ?: last?.p,reset,candidates)
+        if (ball == null && candidates.any { it.reason == "scene change" }) tracker.reset()
         val sample = ball?.let { Sample(it.point,time,it.area,it.xyz,if (it.ends == null) null else it.centroid) }
         val hit = tracker.update(sample,time,ball?.ends)
         return obj("ball" to ball?.json(),"hit" to hit?.p?.json()?.put("time",hit.time)).apply {

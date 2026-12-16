@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { inflateRawSync } from 'node:zlib';
 import { roundThrow } from './native-vectors.mjs';
 import { defaults, homography, project, validQuad, inches, components, createDetector, createTracker, createFrameAnalyzer, scoreDistance, hue,
   analysisToDisplay, calibrateCamera, estimateSpeed } from '../vision.js';
@@ -101,17 +103,85 @@ test('fewer than two frames strictly before impact need more fps even with a lon
 test('frame analyzer attaches the fitted speed and timestamped 3D track to the detected hit', () => {
   const {w,h,config,frames} = roundThrow();
   const analyze = createFrameAnalyzer(w,h,config);
-  let hit;
-  for (const {rgba,time} of frames) {
-    const result = analyze(rgba,time);
-    if (result.hit) hit = result;
-  }
+  const hits = frames.map(({rgba,time}) => analyze(rgba,time)).filter(result => result.hit);
+  assert.equal(hits.length,1);
+  const [hit] = hits;
+  close(hit.hit.x,80.5/w);
   assert.equal(hit.hit.time,120);
   assert.equal(hit.hitTrack.length,6);
   assert.equal(hit.speed.incomingFrames,3);
   assert.equal(hit.speed.confidence,'good');
   const [first,second] = hit.hitTrack;
   close(hit.speed.mph,(second.position3D.x-first.position3D.x)/(second.time-first.time)*3600000/63360);
+});
+
+test('the projected TV home screen produces no hits', () => {
+  // Dec 15 screen recording: TV home screen projected, nobody throwing. Distinct frames only,
+  // in 5-bit colour, minus the stretches where the recorder's pen was being drawn.
+  const data = inflateRawSync(readFileSync(new URL('./fixtures/false-hits-1215.bin',import.meta.url)));
+  const newline = data.indexOf(10);
+  const {width,height,segments} = JSON.parse(data.toString('utf8',0,newline));
+  const corners = [[78,11],[175,23],[179,71],[78,74]].map(([x,y]) => ({x:(x+.5)/width,y:(y+.5)/height}));
+  let offset = newline+1, hits = 0;
+  for (const {times} of segments) {
+    const analyze = createFrameAnalyzer(width,height,{settings:defaults,corners,color:null,projector:false,camera:null});
+    const rgba = new Uint8Array(width*height*4);
+    for (const time of times) {
+      for (let i = 0; i < rgba.length; i += 4) {
+        // Uint8Array addition reconstructs each channel modulo 256.
+        rgba[i] += data[offset++];
+        rgba[i+1] += data[offset++];
+        rgba[i+2] += data[offset++];
+        rgba[i+3] = 255;
+      }
+      if (analyze(rgba,time).hit) hits++;
+    }
+  }
+  assert.equal(offset,data.length);
+  assert.equal(hits,0);
+});
+
+function motionFrame(...rectangles) {
+  const rgba = new Uint8ClampedArray(100*60*4);
+  for (const [left,top,width = 4,height = 4] of rectangles) {
+    for (let y = top; y < top+height; y++) rgba.fill(255,4*(100*y+left),4*(100*y+left+width));
+  }
+  return rgba;
+}
+
+test('a scene change clears a throw and learns the new target background immediately', () => {
+  const corners = square.map(({x,y}) => ({x:.2+.6*x,y:(1+4*y)/6}));
+  const analyze = createFrameAnalyzer(100,60,{settings:defaults,corners});
+  analyze(motionFrame(),0);
+  analyze(motionFrame([0,0,18,60],[70,28]),30); // Motion outside the target does not count.
+  assert.equal(analyze(motionFrame([64,28]),60).track.length,2);
+  const panel = [20,10,18,40]; // 30% of the target, 12% of the frame.
+  const changed = analyze(motionFrame(panel,[58,28]),240);
+  assert.equal(changed.ball,null);
+  assert.equal(changed.hit,null);
+  assert.equal(changed.track.length,0);
+  assert.ok(changed.candidates.some(c => c.reason === 'too large'));
+  assert.ok(changed.candidates.some(c => !c.accepted && c.reason === 'scene change'));
+  const next = analyze(motionFrame(panel,[52,28]),270);
+  close(next.ball.x,54/100);
+  assert.equal(next.track.length,1);
+  assert.ok(next.candidates.every(c => c.reason !== 'too large'));
+});
+
+test('three ball-sized blobs can be tracked and four interrupt the throw', () => {
+  const analyze = createFrameAnalyzer(100,60,{settings:defaults,corners:square});
+  analyze(motionFrame(),0);
+  analyze(motionFrame([20,28]),30);
+  const three = [[26,28],[55,10],[70,45]];
+  const tracked = analyze(motionFrame(...three,[5,5,1,1]),60);
+  assert.equal(tracked.candidates.filter(c => c.accepted).length,3);
+  assert.equal(tracked.track.length,2);
+  const busy = analyze(motionFrame(...three,[80,28],[5,5,1,1]),240);
+  assert.equal(busy.ball,null);
+  assert.equal(busy.hit,null);
+  assert.equal(busy.track.length,0);
+  assert.equal(busy.candidates.filter(c => !c.accepted && c.reason === 'scene change').length,4);
+  assert.ok(busy.candidates.some(c => c.reason === 'too small'));
 });
 
 test('perspective calibration maps corners and the intersection of diagonals', () => {

@@ -62,7 +62,7 @@ Settings, the optional hue and saved calibrations live in this browser’s local
 
 The app schedules work with `requestVideoFrameCallback` where available. A module worker handles background subtraction, optional hue filtering, connected components and track updates. Frames are analyzed at up to 320 pixels on the longest edge. Only one frame is in flight. Chrome can transfer video frames directly to the worker. A compatibility path sends downscaled pixels.
 
-A reversal or sharp drop in image velocity marks the end of the incoming movement. When a moving track disappears for over 150 ms, its last visible position supplies the estimate. A four-point homography maps that camera position to the flat target.
+If more than 15% of the target changes at once or a frame contains more than three ball-sized blobs, the tracker ignores the frame and ends the current track. A reversal or sharp drop in image velocity marks the end of the incoming movement. When a moving track disappears for over 150 ms, its last visible position supplies the estimate. A four-point homography maps that camera position to the flat target.
 
 A single webcam cannot measure contact depth. A catch, occlusion, shadow or change of direction in front of the wall can resemble a hit. Short or head-on trajectories can produce too little visible motion, and fast throws can pass between frames. An oblique view with a clear line of sight, a bright ball, and a plain, stationary background generally helps. The center of a blurred blob can differ from the physical contact point. Accuracy and frame timing depend on the camera, lighting and device.
 
