@@ -38,6 +38,13 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.3.1'
+      - name: Stable signing key (so updates install over the old version)
+        env:
+          KEYSTORE_B64: ${{ secrets.FIELDLINE_DEBUG_KEYSTORE_B64 }}
+        run: |
+          test -n "$KEYSTORE_B64" || { echo "FIELDLINE_DEBUG_KEYSTORE_B64 secret missing"; exit 1; }
+          mkdir -p ~/.android
+          echo "$KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
       - run: node --test test/
       - run: gradle -p android testDebugUnitTest assembleDebug
       - name: Publish sideload APK
