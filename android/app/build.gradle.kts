@@ -19,12 +19,21 @@ android {
     buildFeatures { buildConfig = true }
     namespace = "com.fieldline.camera"
     compileSdk = 37
+    val stableKeystore = System.getenv("FIELDLINE_KEYSTORE")
+    if (!stableKeystore.isNullOrBlank()) {
+        signingConfigs.getByName("debug") {
+            storeFile = file(stableKeystore)
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
     defaultConfig {
         applicationId = "com.fieldline.camera"
         minSdk = 29
         targetSdk = 37
-        versionCode = 9
-        versionName = "1.8"
+        versionCode = 10
+        versionName = "1.8.1"
         buildConfigField("String", "CAST_APP_ID", "\"$castAppId\"")
     }
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/webAssets").get().asFile)

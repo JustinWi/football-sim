@@ -44,10 +44,15 @@ jobs:
           KEYSTORE_B64: ${{ secrets.FIELDLINE_DEBUG_KEYSTORE_B64 }}
         run: |
           test -n "$KEYSTORE_B64" || { echo "FIELDLINE_DEBUG_KEYSTORE_B64 secret missing"; exit 1; }
-          mkdir -p ~/.android
-          echo "$KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/fieldline.keystore"
+          echo "FIELDLINE_KEYSTORE=$RUNNER_TEMP/fieldline.keystore" >> "$GITHUB_ENV"
       - run: node --test test/
       - run: gradle -p android testDebugUnitTest assembleDebug
+      - name: APK is signed with the stable key
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" verify --print-certs android/app/build/outputs/apk/debug/app-debug.apk | tee certs.txt
+          grep -qi "a3f136d1edd0fd88caec269ed77ec91dd671880a82882b2a635af853c57d5be3" certs.txt || { echo "APK not signed with the stable Fieldline key"; exit 1; }
       - name: Publish sideload APK
         env:
           GH_TOKEN: ${{ github.token }}
