@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { inflateRawSync } from 'node:zlib';
-import { roundThrow } from './native-vectors.mjs';
+import { flickerThrow, roundThrow, visionVectors } from './native-vectors.mjs';
 import { defaults, homography, project, validQuad, inches, components, createDetector, createTracker, createFrameAnalyzer, scoreDistance, hue,
   analysisToDisplay, calibrateCamera, calibrationFits, estimateSpeed, frameAspectMismatch } from '../vision.js';
 
@@ -137,10 +137,20 @@ test('frame analyzer attaches the fitted speed and timestamped 3D track to the d
 test('the projected TV home screen produces no hits', () => {
   // Dec 15 screen recording: TV home screen projected, nobody throwing. Distinct frames only,
   // in 5-bit colour, minus the stretches where the recorder's pen was being drawn.
-  const data = inflateRawSync(readFileSync(new URL('./fixtures/false-hits-1215.bin',import.meta.url)));
+  checkHitlessReplay('false-hits-1215.bin',[[78,11],[175,23],[179,71],[78,74]]);
+});
+
+test('the 7:10 PM projector flicker recording produces no hits', () => {
+  // Dec 15 7:10 PM recording, 240 fps camera on a projected TV home screen, nobody throwing. Distinct frames only
+  // (the screen recording holds about 33 per second), 4-bit colour, 1.5-4 s and 17.5-25 s.
+  checkHitlessReplay('flicker-1216.bin',[[54,1],[165,4],[169,73],[54,74]]);
+});
+
+function checkHitlessReplay(file, pixelCorners) {
+  const data = inflateRawSync(readFileSync(new URL('./fixtures/'+file,import.meta.url)));
   const newline = data.indexOf(10);
   const {width,height,segments} = JSON.parse(data.toString('utf8',0,newline));
-  const corners = [[78,11],[175,23],[179,71],[78,74]].map(([x,y]) => ({x:(x+.5)/width,y:(y+.5)/height}));
+  const corners = pixelCorners.map(([x,y]) => ({x:(x+.5)/width,y:(y+.5)/height}));
   let offset = newline+1, hits = 0;
   for (const {times} of segments) {
     const analyze = createFrameAnalyzer(width,height,{settings:defaults,corners,color:null,projector:false,camera:null});
@@ -158,6 +168,86 @@ test('the projected TV home screen produces no hits', () => {
   }
   assert.equal(offset,data.length);
   assert.equal(hits,0);
+}
+
+// A 240 fps camera on a projector: saturated tiles whose red/green and blue swing in opposite directions
+// as colour fields roll down the frame, plus sensor noise. Optionally one straight throw that bounces back.
+function projectorFlicker(seconds, throwIt = false) {
+  const W = 224, H = 126, P = 4.02, R = 40, A = 0.25;
+  const corners = [[54,1],[165,4],[169,73],[54,74]].map(([x,y]) => ({x:(x+.5)/W,y:(y+.5)/H}));
+  const base = new Uint8ClampedArray(W*H*4), lit = new Uint8Array(W*H);
+  for (let i = 0; i < W*H; i++) base.set([205,200,190,255],4*i);
+  for (const [x0,y0,w,h,c] of [[70,20,16,12,[40,90,230]],[110,40,16,12,[240,200,30]],[140,24,12,10,[30,180,220]]]) {
+    for (let y = y0; y < y0+h; y++) for (let x = x0; x < x0+w; x++) { base.set(c,4*(y*W+x)); lit[y*W+x] = 1; }
+  }
+  const analyze = createFrameAnalyzer(W,H,{settings:defaults,corners,color:null,projector:false,camera:null});
+  let seed = 7; const noise = () => { seed = (seed*1103515245+12345) & 0x7fffffff; return (seed/0x7fffffff-.5)*6; };
+  const hits = [];
+  for (let f = 0; f < Math.round(seconds*240); f++) {
+    const rgba = new Uint8ClampedArray(base);
+    for (let y = 0; y < H; y++) {
+      const swing = A*Math.cos(2*Math.PI*(f/P + y/R));
+      for (let x = 0; x < W; x++) {
+        const i = y*W+x, s = 4*i;
+        if (lit[i]) { rgba[s] = base[s]*(1+swing); rgba[s+1] = base[s+1]*(1+swing); rgba[s+2] = base[s+2]*(1-swing); }
+        for (let c = 0; c < 3; c++) rgba[s+c] += noise();
+      }
+    }
+    const k = f-480;
+    if (throwIt && k >= 0 && k < 36) {
+      // 28 frames in a straight line from the bottom-left to (120,45), shrinking, then 8 frames back down-right.
+      const u = Math.min(k,27)/27, back = Math.max(0,k-27);
+      const cx = 20+u*100+back*1.5, cy = 120-u*75+back*2, rad = 7-4*u+back*.1;
+      for (let y = Math.floor(cy-rad); y <= cy+rad; y++) for (let x = Math.floor(cx-rad); x <= cx+rad; x++) {
+        if (x < 0 || y < 0 || x >= W || y >= H || (x-cx)**2+(y-cy)**2 > rad*rad) continue;
+        rgba.set([255,255,255],4*(y*W+x));
+      }
+    }
+    const result = analyze(rgba,f*1000/240);
+    if (result.hit) hits.push(result);
+  }
+  return hits;
+}
+
+test('projector colour flicker at 240 fps produces no hits', () => {
+  assert.equal(projectorFlicker(6).length,0);
+});
+
+test('a straight throw through projector flicker hits once', () => {
+  const hits = projectorFlicker(3,true);
+  assert.equal(hits.length,1);
+  const [{hit,hitTrack}] = hits;
+  assert.ok(Math.abs(hit.x-.538) < .01);
+  assert.ok(Math.abs(hit.y-.361) < .01);
+  assert.ok(hitTrack.length >= 6);
+});
+
+test('the parity scene ignores the flickering tile and pop-up, then scores the reversal', () => {
+  const {w,h,config,frames} = flickerThrow();
+  const analyze = createFrameAnalyzer(w,h,config);
+  const results = frames.map(({rgba,time}) => analyze(rgba,time));
+  const seesTile = result => result.ball && result.ball.x > .7;
+  assert.ok(results.slice(1,6).some(seesTile));
+  assert.equal(results.slice(6).some(seesTile),false);
+  assert.ok(results.slice(0,12).every(result => !result.hit));
+  const hits = results.filter(result => result.hit);
+  assert.equal(hits.length,1);
+  assert.ok(Math.abs(hits[0].hit.x-56.5/200) < .005);
+  close(hits[0].hit.time,87.5);
+});
+
+test('the trajectory gate accepts a steady approach and rejects a pop-up, growth and zigzag', () => {
+  const {tracks} = visionVectors();
+  const steps = name => tracks.find(scenario => scenario.name === name).steps;
+  const hits = (tracker,steps) => steps.map(({point,time}) => tracker.update(point,time)).filter(Boolean);
+  const gated = () => createTracker(1.5,homography(square),true);
+  assert.equal(hits(gated(),steps('gate passes a steady approach').slice(0,8)).length,1);
+  for (const name of ['gate rejects a pop-up reversal','gate rejects a growing approach','gate rejects a zigzag']) {
+    assert.equal(hits(gated(),steps(name)).length,0,name);
+  }
+  const ungated = hits(createTracker(1.5,homography(square)),steps('gate rejects a pop-up reversal'));
+  assert.equal(ungated.length,1);
+  close(ungated[0].x,.52);
 });
 
 function motionFrame(...rectangles) {

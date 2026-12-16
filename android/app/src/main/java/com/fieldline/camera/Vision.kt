@@ -47,6 +47,8 @@ private fun xyzJson(p: DoubleArray) = obj("x" to p[0], "y" to p[1], "z" to p[2])
 
 private const val sceneShare = 0.15
 private const val maxBlobs = 3
+private const val swingRate = 0.1
+private const val swingGain = 2.0
 
 internal class Detector(val w: Int, val h: Int, config: JSONObject) {
     private val settings = config.getJSONObject("settings")
@@ -66,6 +68,8 @@ internal class Detector(val w: Int, val h: Int, config: JSONObject) {
     }
     private val n = w*h
     private val background = FloatArray(n*3)
+    private val swing = FloatArray(3*n)
+    private val last = IntArray(3*n)
     private val mask = ByteArray(n)
     private val queue = IntArray(n)
     private val affinity = if (color.isFinite()) FloatArray(n) else null
@@ -75,11 +79,13 @@ internal class Detector(val w: Int, val h: Int, config: JSONObject) {
     }
     private val targetPixels = max(1,inside.count { it })
     private var ready = false
+    private var frames = 0
 
     fun detect(rgba: ByteArray, prior: Point?, reset: Boolean, candidates: MutableList<Candidate>): Ball? {
         val learn = !ready || reset
         val rate = if (learn) 1.0 else blend
         var changed = 0
+        val swingStep = if (frames > 0) max(swingRate,1.0/(frames+3)) else 0.0
         for (i in 0 until n) {
             val s = i*4
             val r = rgba[s].toInt() and 255
@@ -89,10 +95,18 @@ internal class Detector(val w: Int, val h: Int, config: JSONObject) {
             val dr = r-background[d].toDouble()
             val dg = g-background[d+1].toDouble()
             val db = b-background[d+2].toDouble()
+            val moving = !learn && (abs(dr) >= threshold+swingGain*swing[d] ||
+                abs(dg) >= threshold+swingGain*swing[d+1] || abs(db) >= threshold+swingGain*swing[d+2])
+            if (swingStep != 0.0) {
+                swing[d] = (swing[d] + swingStep*(abs(r-last[d]) - swing[d].toDouble())).toFloat()
+                swing[d+1] = (swing[d+1] + swingStep*(abs(g-last[d+1]) - swing[d+1].toDouble())).toFloat()
+                swing[d+2] = (swing[d+2] + swingStep*(abs(b-last[d+2]) - swing[d+2].toDouble())).toFloat()
+            }
+            last[d] = r; last[d+1] = g; last[d+2] = b
             background[d] = (background[d]+rate*dr).toFloat()
             background[d+1] = (background[d+1]+rate*dg).toFloat()
             background[d+2] = (background[d+2]+rate*db).toFloat()
-            if (learn || maxOf(abs(dr),abs(dg),abs(db)) < threshold) continue
+            if (!moving) continue
             if (inside[i]) changed++
             var region = if (projector || inside[i]) 1 else 2
             if (affinity != null) {
@@ -105,6 +119,7 @@ internal class Detector(val w: Int, val h: Int, config: JSONObject) {
             mask[i] = region.toByte()
         }
         ready = true
+        frames++
         val sceneChanged = changed > sceneShare*targetPixels
         if (sceneChanged) {
             for (i in 0 until n) {
@@ -203,7 +218,11 @@ internal data class Sample(var p: Point, val time: Double, val area: Double?, va
         xyz?.let { put("position3D",xyzJson(it)) }; centroid?.let { put("centroid",it.json()) }
     }
 }
-internal class Tracker(private val cooldown: Double, private val matrix: DoubleArray) {
+private const val areaWindow = 2
+private const val traceSpan = 25
+private const val traceSpeed = 0.5
+private const val tracePace = 4
+internal class Tracker(private val cooldown: Double, private val matrix: DoubleArray, private val trajectory: Boolean = false) {
     val track = ArrayList<Sample>(41)
     var hitTrack: List<Sample> = emptyList()
     var hitFirst = 0.0
@@ -226,7 +245,28 @@ internal class Tracker(private val cooldown: Double, private val matrix: DoubleA
         }
         return track[best]
     }
+    private fun traced(point: Sample): Boolean {
+        if (point.time < track.first().time) return false
+        val seg = track.filter { it.time <= point.time }
+        val run = seg.take(max(3,seg.size-areaWindow))
+        if (run.size < 3) return false
+        val a = run.first(); val b = run.last(); val m = run[run.lastIndex/2]
+        val elapsed = b.time-a.time
+        val ux = b.p.x-a.p.x; val uy = b.p.y-a.p.y; val length = hypot(ux,uy)
+        if (elapsed < traceSpan || length/elapsed*1000 < traceSpeed) return false
+        fun pace(p: Sample, q: Sample) = q.p.distance(p.p)/max(1.0,q.time-p.time)
+        val v1 = pace(a,m); val v2 = pace(m,b)
+        if (max(v1,v2) > tracePace*min(v1,v2)) return false
+        for (i in 1 until run.size) {
+            val p = run[i].p; val prev = run[i-1].p
+            if (((p.x-prev.x)*ux + (p.y-prev.y)*uy)/length < -0.005) return false
+            if (abs((p.x-a.p.x)*uy - (p.y-a.p.y)*ux)/length > 0.15*length+0.005) return false
+        }
+        val early = run.take((run.size+1)/2).mapNotNull { it.area }.maxOrNull() ?: return true
+        return !(b.area != null && early > 0 && b.area > early*1.25)
+    }
     private fun impact(point: Sample, time: Double): Sample? {
+        if (trajectory && !traced(point)) { candidate = null; return null }
         latched = true; candidate = null
         if (time-lastHit < cooldown*1000) return null
         lastHit = time; hitTrack = track.toList(); hitFirst = first
@@ -255,7 +295,7 @@ internal class Tracker(private val cooldown: Double, private val matrix: DoubleA
         if (latched || !qualified) return null
         if (track.size == 2) outbound()?.let { return impact(it,time) }
         val index = track.indexOf(candidate)
-        return impact(if (index >= 0) smallest(index-2,index+2,index)
+        return impact(if (index >= 0) smallest(index-areaWindow,index+areaWindow,index)
             else smallest(0,track.lastIndex,track.lastIndex),time)
     }
     fun update(ball: Sample?, time: Double, ballEnds: Pair<Point,Point>? = null): Sample? {
@@ -287,7 +327,7 @@ internal class Tracker(private val cooldown: Double, private val matrix: DoubleA
         if (track.size >= 3) outbound()?.let { return hit ?: impact(it,time) }
         if (candidate != null) {
             val i = track.indexOf(candidate)
-            return if (i < 0 || track.lastIndex >= i+2) hit ?: finish(time) else hit
+            return if (i < 0 || track.lastIndex >= i+areaWindow) hit ?: finish(time) else hit
         }
         if (track.size < 3) return hit
         val a = track[track.size-3]; val b = track[track.size-2]
@@ -345,7 +385,7 @@ internal fun estimateSpeed(track: List<Sample>, impact: Double, camera: JSONObje
 
 internal class Analyzer(w: Int, h: Int, private val config: JSONObject) {
     private val detector = Detector(w,h,config)
-    val tracker = Tracker(config.getJSONObject("settings").getDouble("cooldown"), config.getJSONArray("matrix").doubles())
+    val tracker = Tracker(config.getJSONObject("settings").getDouble("cooldown"), config.getJSONArray("matrix").doubles(),true)
     private var backgroundChange: Double? = null
     fun frame(pixels: ByteArray, time: Double, change: Double?, candidates: MutableList<Candidate>): JSONObject {
         if (change != null && time < change+400) {

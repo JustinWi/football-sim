@@ -203,7 +203,9 @@ export function createDetector(width, height, corners, settings = defaults, colo
   const mask = new Uint8Array(n), queue = new Int32Array(n), inside = new Uint8Array(n);
   const hueAffinity = color === null ? null : new Float32Array(n);
   const matrix = homography(corners);
-  let targetPixels = 0, ready = false;
+  // Flicker envelope: each channel's mean frame-to-frame step, so a projector's colour fields are not motion.
+  const swing = new Float32Array(3*n), last = new Uint8Array(3*n);
+  let targetPixels = 0, ready = false, frames = 0;
   for (let i = 0; i < n; i++) {
     const p = project(matrix, { x: (i%width+0.5)/width, y: (Math.floor(i/width)+0.5)/height });
     if (p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1) { inside[i] = 1; targetPixels++; }
@@ -211,11 +213,20 @@ export function createDetector(width, height, corners, settings = defaults, colo
   return (rgba, previous = null, resetBackground = false, candidates = []) => {
     if (resetBackground) ready = false;
     let changed = 0;
+    // A plain average over the first frames learns the envelope at once, then a running mean.
+    const swingStep = frames ? Math.max(swingRate,1/(frames+3)) : 0, t = settings.threshold;
     for (let i = 0; i < n; i++) {
       const s = i*4, d = i*3;
       const r = rgba[s], g = rgba[s+1], b = rgba[s+2];
       const dr = r-bg[d], dg = g-bg[d+1], db = b-bg[d+2];
-      const moving = ready && Math.max(Math.abs(dr), Math.abs(dg), Math.abs(db)) >= settings.threshold;
+      const moving = ready && (Math.abs(dr) >= t+swingGain*swing[d] ||
+        Math.abs(dg) >= t+swingGain*swing[d+1] || Math.abs(db) >= t+swingGain*swing[d+2]);
+      if (swingStep) {
+        swing[d] += swingStep*(Math.abs(r-last[d])-swing[d]);
+        swing[d+1] += swingStep*(Math.abs(g-last[d+1])-swing[d+1]);
+        swing[d+2] += swingStep*(Math.abs(b-last[d+2])-swing[d+2]);
+      }
+      last[d] = r; last[d+1] = g; last[d+2] = b;
       const rate = ready ? settings.backgroundRate : 1;
       bg[d] += rate*dr; bg[d+1] += rate*dg; bg[d+2] += rate*db;
       if (!moving) continue;
@@ -229,7 +240,7 @@ export function createDetector(width, height, corners, settings = defaults, colo
         if (h === null || degrees > settings.hueTolerance) mask[i] += 2;
       }
     }
-    ready = true;
+    ready = true; frames++;
     const sceneChanged = changed > sceneShare*targetPixels;
     if (sceneChanged) {
       for (let i = 0; i < n; i++) {
@@ -290,13 +301,16 @@ export function createDetector(width, height, corners, settings = defaults, colo
   };
 }
 
-const sceneShare = 0.15, maxBlobs = 3;
+const sceneShare = 0.15, maxBlobs = 3, swingRate = 0.1, swingGain = 2;
 
 // Track normalized camera positions, with timestamps in milliseconds.
 // The impact is the earliest abrupt change (turn over 60 degrees or a speed drop over 50%),
 // refined to the smallest blob within 2 frames: the ball is farthest from the camera at the wall.
 const turnCos = 0.5, speedDrop = 0.5, areaWindow = 2, fallWindow = 1000;
-export function createTracker(cooldown = defaults.cooldown, wallMatrix = [1,0,0,0,1,0,0,0]) {
+// A throw arrives on a straight, steady run: 3+ detections over 25 ms (6 frames at 240 fps) before the
+// impact window, at least half a frame per second, even pace, no backtracking, not growing.
+const traceSpan = 25, traceSpeed = 0.5, tracePace = 4;
+export function createTracker(cooldown = defaults.cooldown, wallMatrix = [1,0,0,0,1,0,0,0], trajectory = false) {
   let track = [], lastHit = -Infinity, latched = false, qualified = false, candidate = null;
   let hitTrack = [], hitFirstTime, firstEnds, firstTime, previousFrameTime, firstInterval;
   const sized = p => Number.isFinite(p.area);
@@ -310,7 +324,26 @@ export function createTracker(cooldown = defaults.cooldown, wallMatrix = [1,0,0,
     }
     return track[best];
   }
+  function traced(point) {
+    if (point.time < track[0].time) return false; // Bounce-only track: nothing was seen arriving.
+    const seg = track.filter(p => p.time <= point.time);
+    const run = seg.slice(0,Math.max(3,seg.length-areaWindow));
+    if (run.length < 3) return false;
+    const a = run[0], b = run.at(-1), m = run[Math.floor((run.length-1)/2)];
+    const elapsed = b.time-a.time, ux = b.x-a.x, uy = b.y-a.y, length = Math.hypot(ux,uy);
+    if (elapsed < traceSpan || length/elapsed*1000 < traceSpeed) return false;
+    const pace = (p,q) => Math.hypot(q.x-p.x,q.y-p.y)/Math.max(1,q.time-p.time), v1 = pace(a,m), v2 = pace(m,b);
+    if (Math.max(v1,v2) > tracePace*Math.min(v1,v2)) return false;
+    for (let i = 1; i < run.length; i++) {
+      if (((run[i].x-run[i-1].x)*ux + (run[i].y-run[i-1].y)*uy)/length < -0.005) return false;
+      if (Math.abs((run[i].x-a.x)*uy - (run[i].y-a.y)*ux)/length > 0.15*length+0.005) return false;
+    }
+    // The biggest blob in the first half, since the first may be clipped by an edge.
+    const early = Math.max(...run.slice(0,Math.ceil(run.length/2)).map(p => sized(p) ? p.area : -Infinity));
+    return !(sized(b) && early > 0 && b.area > early*1.25);
+  }
   function impact(point, time) {
+    if (trajectory && !traced(point)) { candidate = null; return null; }
     latched = true; candidate = null;
     if (time-lastHit < cooldown*1000) return null;
     lastHit = time;
@@ -412,7 +445,7 @@ export function createTracker(cooldown = defaults.cooldown, wallMatrix = [1,0,0,
 
 export function createFrameAnalyzer(width, height, config) {
   const detect = createDetector(width, height, config.corners, config.settings, config.color, config.projector, config.camera);
-  const tracker = createTracker(config.settings.cooldown,homography(config.corners));
+  const tracker = createTracker(config.settings.cooldown,homography(config.corners),true);
   let backgroundChange = null;
   return (rgba, time, displayChangedAt = null) => {
     const candidates = [];

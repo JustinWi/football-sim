@@ -55,7 +55,7 @@ class VisionParityTest {
         val tracks = vectors.getJSONArray("tracks")
         for (i in 0 until tracks.length()) {
             val scenario = tracks.getJSONObject(i)
-            val tracker = Tracker(scenario.getDouble("cooldown"),scenario.getJSONArray("matrix").doubles())
+            val tracker = Tracker(scenario.getDouble("cooldown"),scenario.getJSONArray("matrix").doubles(),scenario.optBoolean("trajectory"))
             val steps = scenario.getJSONArray("steps")
             for (j in 0 until steps.length()) {
                 val f = steps.getJSONObject(j); val time = f.getDouble("time")
