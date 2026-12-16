@@ -1,4 +1,4 @@
-import { analysisToDisplay, calibrateCamera, defaults, estimateSpeed, homography, hue, inches, project, ringScores, scoreDistance, targetRadius, validQuad } from './vision.js';
+import { analysisToDisplay, calibrateCamera, calibrationFits, defaults, estimateSpeed, frameAspectMismatch, homography, hue, inches, project, ringScores, scoreDistance, targetRadius, validQuad } from './vision.js';
 
 const $ = id => document.getElementById(id);
 const video = $('video'), stage = $('stage'), overlay = $('overlay'), source = $('source');
@@ -59,7 +59,8 @@ let corners = [], matrix = null, savedAspect = 0, sessionCalibration = null, sam
 let color = read('color', null);
 let sampleRGB = read('sampleRGB',null);
 if (!Array.isArray(sampleRGB) || sampleRGB.length !== 3 || !sampleRGB.every(v => Number.isFinite(v) && v >= 0 && v <= 255)) sampleRGB = null;
-let fill = read('fill','16:9') === '4:3' ? '4:3' : '16:9';
+let fill = read('projectorFill','screen');
+if (!['screen','16:9','4:3'].includes(fill)) fill = 'screen';
 if (!Number.isFinite(color) || color < 0 || color >= 360) color = null;
 let hits = [], hitCount = 0, totalScore = 0, totalDistance = 0, lastImpact = null, impactTrack = null, result = null;
 let presentation = '', displayChangedAt = null, frameTimeout = null;
@@ -73,6 +74,7 @@ const fallbackContext = fallbackCanvas.getContext('2d',{willReadFrequently:true}
 const feedWidth = () => native ? nativeInfo?.width : video.videoWidth;
 const feedHeight = () => native ? nativeInfo?.height : video.videoHeight;
 const aspect = () => feedWidth()/feedHeight();
+const screenAspect = () => Math.max(screen.width,screen.height)/Math.min(screen.width,screen.height);
 const isLive = () => native ? !!nativeInfo : !!stream && video.videoWidth > 0;
 const calibrationKey = () => 'calibration.' + cameraId;
 const sameAspect = ratio => Math.abs(aspect()/ratio - 1) < 0.015;
@@ -116,6 +118,7 @@ function showNativePreview() {
 }
 
 function render() {
+  document.documentElement.dataset.fill = fill;
   document.documentElement.style.setProperty('--fill',fill === '4:3' ? 4/3 : 16/9);
   $('fill').value = fill;
   document.body.dataset.view = view;
@@ -222,7 +225,7 @@ async function expandPresentation() {
     if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
     return;
   }
-  try { await screen.orientation?.lock?.('landscape'); } catch { /* Rotate manually if needed. */ }
+  try { if (!native) await screen.orientation?.lock?.('landscape'); } catch { /* Rotate manually if needed. */ }
 }
 function enterProjector(expand = true) {
   stopTracking();
@@ -240,7 +243,7 @@ function exitPresentation() {
   const wasProjector = presentation === 'projector';
   setPresentation('');
   if (wasProjector) stopTracking();
-  try { screen.orientation?.unlock?.(); } catch { /* Optional platform API. */ }
+  try { if (!native) screen.orientation?.unlock?.(); } catch { /* Optional platform API. */ }
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   if (wasProjector) { loadCalibration(); startTracking(); }
   render();
@@ -318,8 +321,8 @@ function refreshCalibration(record) {
 }
 function loadCalibration() {
   const record = isLive() ? sessionCalibration ?? (cameraId ? read(calibrationKey(),null) : null) : null;
-  const matchesFill = record?.fill ? record.fill === fill : presentation !== 'projector';
-  if (record && matchesFill && sameAspect(record.aspect) && Array.isArray(record.corners) && validQuad(record.corners)) {
+  if (record && calibrationFits(record,{fill,screenAspect:screenAspect(),projector:presentation === 'projector'}) &&
+      sameAspect(record.aspect) && Array.isArray(record.corners) && validQuad(record.corners)) {
     corners = record.corners.map(p => ({...p}));
     matrix = homography(corners);
     savedAspect = record.aspect;
@@ -413,6 +416,7 @@ async function refreshPreview() {
   } finally { pollingPreview = false; }
 }
 if (native) window.fieldlineEvent = (name,data) => {
+  if (name === 'back' && presentation) return exitPresentation();
   if (name === 'notice') return announce(data);
   if (name === 'reconnect') return connect(source.value,true);
   if (name === 'frames') {
@@ -531,15 +535,18 @@ overlay.onlostpointercapture = () => {
 };
 $('reset-cal').onclick = () => { corners = []; announce('Tap four corners, then save the new calibration.'); render(); };
 $('fill').onchange = () => {
-  fill = $('fill').value; write('fill',fill); loadCalibration(); render();
+  fill = $('fill').value; write('projectorFill',fill); loadCalibration(); render();
   announce('Tap the four outer corners of the white projector frame.');
 };
 $('save-cal').onclick = () => {
   if (!isLive() || !validQuad(corners)) return;
   matrix = homography(corners); savedAspect = aspect();
-  sessionCalibration = refreshCalibration({corners:corners.map(p => ({...p})),matrix,aspect:savedAspect,fill});
+  sessionCalibration = refreshCalibration({corners:corners.map(p => ({...p})),matrix,aspect:savedAspect,fill,screenAspect:screenAspect()});
   clearHits();
-  view = 'play'; announce(cameraId ? 'Calibration saved.' : 'Calibration applies to this camera session.');
+  view = 'play';
+  const boxAspect = fill === 'screen' ? sessionCalibration.screenAspect : fill === '4:3' ? 4/3 : 16/9;
+  if (frameAspectMismatch(settings,boxAspect)) announce('Measure the projected frame, then update Width and Height in Settings.');
+  else announce(cameraId ? 'Calibration saved.' : 'Calibration applies to this camera session.');
   if (presentation === 'corners') return enterProjector();
   startTracking(); render();
 };

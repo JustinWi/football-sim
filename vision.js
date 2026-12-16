@@ -8,6 +8,16 @@ export const defaults = Object.freeze({
 // The football's minor axis measures its 6.7 inch diameter in any orientation.
 export const ballDiameters = {football:6.7, baseball:2.9, softball:3.8};
 
+export function calibrationFits(record, {fill, screenAspect, projector}) {
+  if (!record.fill) return !projector;
+  if (record.fill !== fill) return false;
+  return fill !== 'screen' || (Number.isFinite(record.screenAspect) && Math.abs(record.screenAspect/screenAspect - 1) < 0.015);
+}
+
+export function frameAspectMismatch(settings, boxAspect) {
+  return Math.abs((settings.width/settings.height)/boxAspect - 1) > 0.05;
+}
+
 // The tracker normalizes the upright image. Both preview layers fill the same stage.
 export function analysisToDisplay({x,y}, width, height) {
   return {x:x*width,y:y*height};

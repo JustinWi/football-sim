@@ -4,10 +4,29 @@ import { readFileSync } from 'node:fs';
 import { inflateRawSync } from 'node:zlib';
 import { roundThrow } from './native-vectors.mjs';
 import { defaults, homography, project, validQuad, inches, components, createDetector, createTracker, createFrameAnalyzer, scoreDistance, hue,
-  analysisToDisplay, calibrateCamera, estimateSpeed } from '../vision.js';
+  analysisToDisplay, calibrateCamera, calibrationFits, estimateSpeed, frameAspectMismatch } from '../vision.js';
 
 const square = [{x:0,y:0},{x:1,y:0},{x:1,y:1},{x:0,y:1}];
 const close = (a,b) => assert.ok(Math.abs(a-b) < 1e-8, 'Expected '+a+' ≈ '+b);
+
+test('saved calibration fits the selected fill and full-screen aspect', () => {
+  const cover = {fill:'screen',screenAspect:2.34,projector:true};
+  assert.equal(calibrationFits({},{...cover,projector:false}),true);
+  assert.equal(calibrationFits({},cover),false);
+  assert.equal(calibrationFits({fill:'16:9'},cover),false);
+  const saved = {fill:'screen',screenAspect:2.333};
+  assert.equal(calibrationFits(saved,cover),true);
+  assert.equal(calibrationFits(saved,{...cover,screenAspect:1.11}),false);
+  assert.equal(calibrationFits({fill:'screen'},cover),false);
+  assert.equal(calibrationFits({fill:'4:3'},{...cover,fill:'4:3'}),true);
+});
+
+test('measured frame dimensions match the projected box within five percent', () => {
+  const wide = {width:80,height:45};
+  assert.equal(frameAspectMismatch(wide,16/9),false);
+  assert.equal(frameAspectMismatch(wide,2.333),true);
+  assert.equal(frameAspectMismatch(defaults,4/3),true);
+});
 
 test('normalized analysis points follow the displayed feed across aspect and orientation changes', () => {
   // (168, 31.5) in the 224 × 126 analysis frame, already normalized by the tracker.

@@ -12,7 +12,7 @@ For Android, publish this folder at the root of a GitHub Pages site or project s
 
 1. In Chrome on the phone, open the [Android release](https://github.com/JustinWi/football-sim/releases/tag/android-latest) and download **Fieldline.apk** under **Assets**.
 2. Open the download. If Android asks for permission, tap **Settings**, enable **Allow from this source** for Chrome under **Install unknown apps**, then return and tap **Install**.
-3. Open **Fieldline → Camera → Enable camera** and allow camera access. Mount the phone in the orientation you’ll use, set the corners, and start Play. Use Samsung’s screen mirroring to cast the phone display as usual. **Projector mode** fills the mirrored display with the target.
+3. Open **Fieldline → Camera → Enable camera** and allow camera access. Mount the phone in the orientation you’ll use, set the corners, and start Play. Use Samsung’s screen mirroring to cast the phone display as usual. By default, **Projector mode** fills the whole phone screen in landscape with the system bars hidden. Tap the target or press Back to exit.
 4. A new GitHub-hosted build can have a different debug signature. If Android reports a signature conflict, export any throws you want to keep, uninstall Fieldline, and install the new APK. Uninstalling clears local calibration and settings.
 
 ### Camera and debug readings
@@ -51,12 +51,15 @@ Settings, the optional hue and saved calibrations live in this browser’s local
 | Setting | Default | Effect |
 | --- | --- | --- |
 | Width / height | 80 / 51 in | Sets the map proportions and converts normalized impact positions to inches. |
+| Projector fill | Full screen | In Calibrate, choose 16:9 or 4:3 to letterbox the projected frame. |
 | Motion threshold | 32 | Minimum change in any RGB channel (0–255) from the running background. Raise it if sensor noise triggers detections. |
 | Background blend | 0.035 | Fraction of the current frame mixed into the background per processed frame. Higher values adapt faster. |
 | Min. / max. area | 0.03% / 5.5% | Allowed connected-blob area as a percentage of the calibrated target’s camera pixels. |
 | Min. / max. elongation | 1 / 4 | Allowed ratio of the blob’s major to minor spread, accounting for its orientation. |
 | Hue tolerance | 24° | Maximum distance around the color wheel from a sampled hue. Applies when a color is set. |
 | Hit cooldown | 1.5 s | Minimum interval between accepted hits. Tracking also latches a hit until the current track ends. |
+
+After changing the fill or folding or unfolding the phone, set the corners again and re-measure the projected frame’s Width and Height.
 
 ## How impact is estimated
 

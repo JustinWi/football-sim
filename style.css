@@ -144,6 +144,8 @@ body[data-presentation=corners] #corner-list{display:none}
 .projected-area{position:absolute;inset:0;margin:auto;width:min(100vw,calc(100dvh * var(--fill,1.777778)));height:min(100dvh,calc(100vw / var(--fill,1.777778)))}
 #corner-lights{position:fixed;pointer-events:none;z-index:5}
 .frame-marks{position:absolute;inset:0;pointer-events:none;box-shadow:inset 0 0 0 min(3dvh,calc(3vw / var(--fill,1.777778))) white}
+html[data-fill=screen] .projected-area{width:100vw;height:100dvh}
+html[data-fill=screen] .frame-marks{box-shadow:inset 0 0 0 3vmin white}
 .frame-marks i{position:absolute;width:10%;height:15%;border:0 solid white}
 .frame-marks i:nth-child(1){top:3%;left:1.7%;border-width:5px 0 0 5px}
 .frame-marks i:nth-child(2){top:3%;right:1.7%;border-width:5px 5px 0 0}

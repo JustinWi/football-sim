@@ -3,6 +3,7 @@ package com.fieldline.camera
 import android.Manifest
 import android.app.Activity
 import android.content.ContentValues
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
@@ -21,6 +22,8 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.webkit.*
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -31,6 +34,9 @@ import kotlin.math.*
 
 class MainActivity : Activity() {
     private val origin = "https://fieldline.invalid"
+    private lateinit var content: FrameLayout
+    private var presenting = false
+    private val presentationBack = if (Build.VERSION.SDK_INT >= 33) OnBackInvokedCallback { emit("back",true) } else null
     private lateinit var web: WebView
     private lateinit var previewView: SurfaceView
     private val thread = HandlerThread("Camera2 analysis")
@@ -140,12 +146,13 @@ class MainActivity : Activity() {
                 } catch (e: Exception) { response("text/plain",null,500) }
             }
         }
-        val content = FrameLayout(this)
+        content = FrameLayout(this)
         content.setBackgroundColor(Color.rgb(20,23,21))
         content.addView(previewView,FrameLayout.LayoutParams(1,1,Gravity.TOP or Gravity.LEFT))
         content.addView(web,FrameLayout.LayoutParams(-1,-1))
         content.setOnApplyWindowInsetsListener { v,insets ->
-            v.setPadding(insets.systemWindowInsetLeft,insets.systemWindowInsetTop,insets.systemWindowInsetRight,insets.systemWindowInsetBottom)
+            if (presenting) v.setPadding(0,0,0,0)
+            else v.setPadding(insets.systemWindowInsetLeft,insets.systemWindowInsetTop,insets.systemWindowInsetRight,insets.systemWindowInsetBottom)
             insets
         }
         setContentView(content)
@@ -239,6 +246,24 @@ class MainActivity : Activity() {
         } }
         @JavascriptInterface fun cameras() = try { camera.cameras().toString() } catch (e: Exception) { "[]" }
         @JavascriptInterface fun fullscreen(enabled: Boolean) { runOnUiThread {
+            if (presenting == enabled) return@runOnUiThread
+            presenting = enabled
+            val params = window.attributes
+            params.layoutInDisplayCutoutMode = when {
+                !enabled -> WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+                Build.VERSION.SDK_INT >= 30 -> WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                else -> WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+            window.attributes = params
+            requestedOrientation = when {
+                !enabled -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_LOCKED
+                else -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            }
+            if (Build.VERSION.SDK_INT >= 33 && presentationBack != null) {
+                if (enabled) onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT,presentationBack)
+                else onBackInvokedDispatcher.unregisterOnBackInvokedCallback(presentationBack)
+            }
             if (Build.VERSION.SDK_INT >= 30) {
                 window.insetsController?.apply {
                     systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -249,6 +274,7 @@ class MainActivity : Activity() {
                     View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
                     else View.SYSTEM_UI_FLAG_VISIBLE
             }
+            content.requestApplyInsets()
         } }
         @JavascriptInterface fun start(token: Int,id: String,us: Int,jsNow: Double) {
             val offset = jsNow-clockMs()
@@ -325,6 +351,10 @@ class MainActivity : Activity() {
                 if (foreground) start.run() else reconnect = true
             } else emit("error",obj("token" to openToken,"message" to "Camera permission is required. Allow Camera in Android settings and try again."))
         }
+    }
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (presenting) emit("back",true) else super.onBackPressed()
     }
     override fun onResume() {
         super.onResume(); displayRotation = currentRotation(); foreground = true; web.onResume()
