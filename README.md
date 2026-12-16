@@ -15,6 +15,12 @@ For Android, publish this folder at the root of a GitHub Pages site or project s
 3. Open **Fieldline → Camera → Enable camera** and allow camera access. Mount the phone in the orientation you’ll use, set the corners, and start Play. Use Samsung’s screen mirroring to cast the phone display as usual. By default, **Projector mode** fills the whole phone screen in landscape with the system bars hidden. Tap the target or press Back to exit.
 4. A new GitHub-hosted build can have a different debug signature. If Android reports a signature conflict, export any throws you want to keep, uninstall Fieldline, and install the new APK. Uninstalling clears local calibration and settings.
 
+### Cast to a TV (v1.7)
+
+In **Projector mode**, tap **Cast** and pick the TV. With **Full screen** selected, the target fills the TV and the phone keeps running the camera and tracking hits. The first time you cast, tap **Set corners** again. Calibration depends on the screen shape. You can check the installed Android version at the bottom of **Settings**.
+
+Builds with an empty receiver ID hide the Cast button. To enable it, register `https://justinwi.github.io/football-sim/cast/receiver.html` as a Custom Receiver in the Google Cast SDK console, then put its app ID in `fieldlineCastAppId` in `android/gradle.properties`.
+
 ### Camera and debug readings
 
 - In **Camera** and **Calibrate**, look for sharp detail in the feed. The footer shows the native preview resolution.
@@ -34,7 +40,7 @@ Fieldline opens the fastest advertised rear camera and favors Main on a tie. It 
 
 ### Build the Android app
 
-From `android/` run `sh gradlew testDebugUnitTest assembleDebug` (Windows: `.\gradlew.bat testDebugUnitTest assembleDebug`) with JDK 21, Android SDK platform 37, and Node 24. The first build downloads Gradle and Android build dependencies. Gradle bundles the four web assets from the repository root and generates Kotlin test inputs and expected results using `vision.js`. The APK is `app/build/outputs/apk/debug/app-debug.apk`. The Android workflow runs the web and Kotlin tests before replacing the release APK on qualifying pushes to main.
+From `android/` run `sh gradlew testDebugUnitTest assembleDebug` (Windows: `.\gradlew.bat testDebugUnitTest assembleDebug`) with JDK 21, Android SDK platform 37, and Node 24. The first build downloads Gradle and Android build dependencies. Gradle bundles the five web assets from the repository root and generates Kotlin test inputs and expected results using `vision.js`. The APK is `app/build/outputs/apk/debug/app-debug.apk`. The Android workflow runs the web and Kotlin tests before replacing the release APK on qualifying pushes to main.
 
 ## Set up a throw
 

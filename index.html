@@ -96,6 +96,7 @@
   <div class="projection-distance"><span>From center</span><strong id="projected-distance">—</strong> <small>in</small><span id="projected-points"></span><span id="projected-speed"></span></div>
   <div class="projection-actions"><i id="tracking-dot" role="img" aria-label="No tracking frames"></i>
     <button id="projector-missed" class="screen-button" disabled>Missed throw</button>
+    <button id="cast-projector" class="screen-button" aria-pressed="false" hidden>Cast</button>
     <button id="setup-projection" class="screen-button" hidden>Set corners</button>
     <button id="expand-projector" class="screen-button" aria-label="Full screen" hidden><svg><use href="#i-expand"/></svg></button>
     <button id="exit-projector" class="screen-button">Exit</button></div>
@@ -123,6 +124,9 @@
     <a id="save-zip" hidden>Download ZIP</a><p id="export-status" role="status"></p>
   </div>
 </dialog>
+<dialog id="cast-picker" aria-labelledby="cast-heading"><div class="panel-title"><h2 id="cast-heading">Cast to a TV</h2><button id="cast-close" class="secondary">Close</button></div>
+  <div id="cast-list" class="cast-list"></div><p class="hint" id="cast-empty">Looking for TVs on this Wi-Fi.</p>
+  <div class="dialog-actions"><button id="cast-stop" class="secondary" hidden>Stop casting</button></div></dialog>
 <dialog id="settings"><form id="settings-form"><div class="panel-title"><h2>Settings</h2><button type="button" id="close-settings" class="icon-btn" aria-label="Close settings"><svg><use href="#i-x"/></svg></button></div>
   <div class="settings-body"><h3>Target dimensions</h3><div class="fields" id="dimensions"></div>
     <h3>Ball speed (experimental)</h3><div class="fields" id="speed-settings">
@@ -137,6 +141,7 @@
         <option value="auto">Auto</option><option value="manual">Manual (regular session)</option>
       </select></label></div>
       <details id="camera-diagnostics"><summary>Camera diagnostics</summary><div id="camera-rows"></div></details>
-    </section></div>
+    </section>
+    <p class="hint" id="app-version" hidden></p></div>
   <div class="dialog-actions"><button type="button" id="cancel-settings" class="secondary">Cancel</button><button class="primary">Save settings</button></div></form></dialog>
 <script type="module" src="./app.js"></script></body></html>

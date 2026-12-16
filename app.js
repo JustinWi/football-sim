@@ -1,4 +1,5 @@
-import { analysisToDisplay, calibrateCamera, calibrationFits, defaults, estimateSpeed, frameAspectMismatch, homography, hue, inches, project, ringScores, scoreDistance, targetRadius, validQuad } from './vision.js';
+import { analysisToDisplay, calibrateCamera, calibrationFits, defaults, estimateSpeed, frameAspectMismatch, homography, hue, inches, project, scoreDistance, validQuad } from './vision.js';
+import { applyFill, drawRings, drawMarkers, renderSpeed, projectionState, paintProjection } from './projection.js';
 
 const $ = id => document.getElementById(id);
 const video = $('video'), stage = $('stage'), overlay = $('overlay'), source = $('source');
@@ -17,6 +18,10 @@ const fields = {
   hueTolerance: ['Hue tolerance (°)', 1, 180, 1], cooldown: ['Hit cooldown (s)', 0, 60, 'any']
 };
 const native = window.FieldlineCamera;
+if (native?.version) {
+  $('app-version').textContent = 'Fieldline Android v'+native.version();
+  $('app-version').hidden = false;
+}
 const previewCanvas = $('native-preview');
 let nativeInfo = null, nativeStats = null, nativeTracking = false, nativeTrack = [];
 let cameraProfiles = [], sourceExplicit = false;
@@ -64,6 +69,7 @@ if (!['screen','16:9','4:3'].includes(fill)) fill = 'screen';
 if (!Number.isFinite(color) || color < 0 || color >= 360) color = null;
 let hits = [], hitCount = 0, totalScore = 0, totalDistance = 0, lastImpact = null, impactTrack = null, result = null;
 let presentation = '', displayChangedAt = null, frameTimeout = null;
+let castReady = !!native?.castAvailable?.(), castState = 'off', castName = '', castAspect = null, castSent = null, castRoutes = [];
 let worker = null, generation = 0, frameId = null, lastVideoTime = -1, fallbackDelivery, lastCaptureTime = null;
 let useVideoCallback = false;
 let lock = null, lockEpoch = 0;
@@ -74,7 +80,7 @@ const fallbackContext = fallbackCanvas.getContext('2d',{willReadFrequently:true}
 const feedWidth = () => native ? nativeInfo?.width : video.videoWidth;
 const feedHeight = () => native ? nativeInfo?.height : video.videoHeight;
 const aspect = () => feedWidth()/feedHeight();
-const screenAspect = () => Math.max(screen.width,screen.height)/Math.min(screen.width,screen.height);
+const screenAspect = () => castAspect ?? Math.max(screen.width,screen.height)/Math.min(screen.width,screen.height);
 const isLive = () => native ? !!nativeInfo : !!stream && video.videoWidth > 0;
 const calibrationKey = () => 'calibration.' + cameraId;
 const sameAspect = ratio => Math.abs(aspect()/ratio - 1) < 0.015;
@@ -118,8 +124,7 @@ function showNativePreview() {
 }
 
 function render() {
-  document.documentElement.dataset.fill = fill;
-  document.documentElement.style.setProperty('--fill',fill === '4:3' ? 4/3 : 16/9);
+  applyFill(document.documentElement,fill);
   $('fill').value = fill;
   document.body.dataset.view = view;
   [$('title').textContent, $('intro').textContent] = pages[view];
@@ -129,6 +134,9 @@ function render() {
   }
   const live = isLive(), play = view === 'play', cal = view === 'calibrate';
   $('open-projector').hidden = !play;
+  $('cast-projector').hidden = !castReady;
+  $('cast-projector').textContent = castState === 'connected' ? 'Casting' : 'Cast';
+  $('cast-projector').setAttribute('aria-pressed',String(castState === 'connected'));
   $('setup-projection').hidden = !live || !!matrix || busy;
   $('project-corners').textContent = presentation === 'corners' ? 'Hide corner markers' : 'Project corner markers';
   $('cal-state').textContent = !live ? 'Camera required' : matrix ? 'Target configured' : 'Set target corners';
@@ -177,6 +185,7 @@ function render() {
   native?.lighting(JSON.stringify(validQuad(corners) ? homography(corners) : null),JSON.stringify(sampleRGB));
   updateLighting();
   drawOverlay();
+  syncCast();
 }
 
 function goto(page) {
@@ -215,6 +224,7 @@ function setPresentation(mode) {
   for (const element of document.querySelectorAll('main,.rail')) element.inert = mode === 'projector';
   $('expand-projector').hidden = !!document.fullscreenElement || !document.fullscreenEnabled;
   markDisplayChange();
+  syncCast();
 }
 async function expandPresentation() {
   if (!document.fullscreenElement && document.fullscreenEnabled) {
@@ -233,7 +243,7 @@ function enterProjector(expand = true) {
   loadCalibration();
   if (expand) expandPresentation();
   view = 'play';
-  render(); drawRings(); renderProjection();
+  render(); drawRings($('projected-rings'),settings); renderProjection();
   $('exit-projector').focus({preventScroll:true});
   if (isLive()) startTracking();
   else if (!busy) connect();
@@ -254,8 +264,30 @@ $('projector').onclick = event => {
   if (event.target.closest('#setup-projection')) {
     setPresentation('corners'); expandPresentation(); goto('calibrate');
   } else if (event.target.closest('#expand-projector')) expandPresentation();
+  else if (event.target.closest('#cast-projector')) openCastPicker();
   else exitPresentation();
 };
+function openCastPicker() {
+  castRoutes = [];
+  renderCastPicker();
+  $('cast-picker').showModal();
+  native.castDevices(true);
+}
+function renderCastPicker() {
+  $('cast-list').replaceChildren(...castRoutes.map(route => {
+    const button = document.createElement('button');
+    button.className = 'secondary';
+    button.textContent = route.name;
+    if (route.selected) button.setAttribute('aria-current','true');
+    button.onclick = () => { native.castSelect(route.id); $('cast-picker').close(); };
+    return button;
+  }));
+  $('cast-empty').hidden = castRoutes.length > 0;
+  $('cast-stop').hidden = castState !== 'connected';
+}
+$('cast-picker').onclose = () => native.castDevices(false);
+$('cast-close').onclick = () => $('cast-picker').close();
+$('cast-stop').onclick = () => { native.castStop(); $('cast-picker').close(); };
 $('project-corners').onclick = () => {
   if (presentation === 'corners') return exitPresentation();
   setPresentation('corners'); expandPresentation(); render();
@@ -266,7 +298,7 @@ document.addEventListener('fullscreenchange',() => {
   markDisplayChange();
 });
 document.addEventListener('keydown',event => {
-  if (presentation && event.key === 'Escape') exitPresentation();
+  if (presentation && event.key === 'Escape' && !$('cast-picker').open) exitPresentation();
 });
 window.addEventListener('resize',markDisplayChange);
 
@@ -416,6 +448,7 @@ async function refreshPreview() {
   } finally { pollingPreview = false; }
 }
 if (native) window.fieldlineEvent = (name,data) => {
+  if (name === 'back' && $('cast-picker').open) return $('cast-picker').close();
   if (name === 'back' && presentation) return exitPresentation();
   if (name === 'notice') return announce(data);
   if (name === 'reconnect') return connect(source.value,true);
@@ -442,6 +475,32 @@ if (native) window.fieldlineEvent = (name,data) => {
     } else if ($('debug').checked) drawOverlay();
     return;
   }
+  if (name === 'castReady') { castReady = true; return render(); }
+  if (name === 'castDevices') { castRoutes = data; return renderCastPicker(); }
+  if (name === 'cast') {
+    const previous = castState;
+    castState = data.state;
+    if (castState === 'connected') {
+      castName = data.name || 'TV';
+      castSent = null;
+      if (previous !== 'connected') announce('Casting to '+castName+'.');
+      syncCast();
+    } else if (castState === 'failed' || castState === 'off') {
+      if (castState === 'failed') announce('Could not cast. Check the TV and try again.');
+      else if (previous === 'connected') announce('Casting stopped.');
+      castState = 'off';
+      setCastAspect(null);
+    }
+    renderCastPicker();
+    return render();
+  }
+  if (name === 'castMessage') {
+    if (castState === 'connected' && data.type === 'shown') {
+      if (Number.isFinite(data.aspect) && data.aspect > 0) setCastAspect(Math.max(data.aspect,1/data.aspect));
+      markDisplayChange();
+    }
+    return;
+  }
   if (data.token !== requestId) return;
   if (name === 'preview') { windowPreview = data.shown; showNativePreview(); }
   if (name === 'throwTrack') {
@@ -455,7 +514,7 @@ if (native) window.fieldlineEvent = (name,data) => {
     if (hit) hit.speed = record.speed;
     if (hit && hit === hits.at(-1)) {
       renderSpeed($('latest-speed'),hit.speed);
-      if (presentation === 'projector') { renderSpeed($('projected-speed'),hit.speed); markDisplayChange(); }
+      if (presentation === 'projector') renderProjection();
     }
     if (latestNativeThrow?.id === data.id) { latestNativeThrow.fps = data.fps; updateLighting(); }
     if (reviewing === record && $('review').open) drawReview();
@@ -596,63 +655,36 @@ function drawOverlay() {
 new ResizeObserver(drawOverlay).observe(stage);
 $('debug').onchange = render;
 
-function drawRings() {
-  const svg = $('projected-rings'), radius = targetRadius(settings);
-  svg.setAttribute('viewBox',[-settings.width/2,-settings.height/2,settings.width,settings.height].join(' '));
-  svg.replaceChildren();
-  const fills = ['#bccbff','#796ee2','#5753a7','#393c7c','#272d57'];
-  for (let i = ringScores.length - 1; i >= 0; i--) {
-    const circle = document.createElementNS(svg.namespaceURI,'circle');
-    circle.setAttribute('r',radius*(i+1)/ringScores.length);
-    circle.setAttribute('fill',fills[i]);
-    svg.append(circle);
-    const label = document.createElementNS(svg.namespaceURI,'text');
-    label.setAttribute('x',i ? radius*(i+0.5)/ringScores.length : 0);
-    label.setAttribute('font-size',radius*0.085);
-    label.setAttribute('fill',i ? '#e5e7ff' : '#24264a');
-    label.textContent = ringScores[i];
-    svg.append(label);
-  }
-}
-function drawMarkers(container) {
-  // Pin off-screen misses to the nearest edge; retain the measured distance.
-  const percent = n => Math.min(100,Math.max(0,n*100))+'%';
-  container.replaceChildren(...hits.map(hit => {
-    const mark = document.createElement('span');
-    mark.className = 'marker'; mark.textContent = hit.id;
-    mark.style.left = percent(hit.point.x); mark.style.top = percent(hit.point.y);
-    return mark;
-  }));
-}
-function renderSpeed(container,speed) {
-  container.replaceChildren();
-  if (!speed) return;
-  const value = speed.mph === null ? speed.reason : speed.mph.toFixed(1)+' mph'+
-    (speed.method === 'time of flight' ? ' (lower bound)' : '');
-  const tag = document.createElement('small');
-  tag.className = 'speed-confidence';
-  tag.textContent = speed.confidence;
-  tag.setAttribute('aria-label','Confidence '+speed.confidence);
-  container.append('Experimental speed: '+value+' ',tag);
-  if (speed.throwFps >= 200) container.append(' · 240 fps throw');
+function currentProjectionState() {
+  return projectionState({mode:presentation,fill,settings,hits,totalScore,hitCount,totalDistance});
 }
 function renderProjection() {
-  const newest = hits.at(-1);
-  drawMarkers($('projected-markers'));
-  $('projected-distance').textContent = newest ? newest.distance.toFixed(1) : '—';
-  renderSpeed($('projected-speed'),newest?.speed);
-  $('projected-points').textContent = newest ? (newest.score ? '+'+newest.score+(newest.score === 1 ? ' point' : ' points') : 'Miss · 0 points') : '';
-  $('projected-score').textContent = totalScore;
-  $('projected-throws').textContent = hitCount;
-  $('projected-average').textContent = hitCount ? (totalDistance/hitCount).toFixed(1) : '—';
+  const state = currentProjectionState();
+  paintProjection(document,state);
   markDisplayChange();
+  syncCast(state);
+}
+function syncCast(state) {
+  if (castState !== 'connected') return;
+  const message = JSON.stringify(state ?? currentProjectionState());
+  if (message === castSent) return;
+  castSent = message;
+  native.castSend(message);
+}
+function setCastAspect(next) {
+  if (next === castAspect || (next && castAspect && Math.abs(next/castAspect - 1) < 0.005)) return;
+  castAspect = next;
+  if (presentation === 'projector') {
+    stopTracking(); loadCalibration(); startTracking(); render();
+    if (!matrix && isLive()) announce('Set corners for this screen.');
+  }
 }
 function renderHits() {
   const newest = hits.at(-1);
   const signed = n => (n > 0 ? '+' : '')+n.toFixed(1);
   $('latest').textContent = newest ? 'Hit '+newest.id+' · X '+signed(newest.x)+' in · Y '+signed(newest.y)+' in · '+newest.distance.toFixed(1)+' in from center' : 'Waiting for the first hit';
   renderSpeed($('latest-speed'),newest?.speed);
-  drawMarkers($('markers'));
+  drawMarkers($('markers'),hits);
   if (presentation === 'projector') renderProjection();
   $('hit-list').innerHTML = hits.length ? '<table><thead><tr><th>Hit</th><th>X (in)</th><th>Y (in)</th><th>Dist (in)</th></tr></thead><tbody>'+
     [...hits].reverse().map(h => '<tr><td>'+h.id+'</td><td>'+signed(h.x)+'</td><td>'+signed(h.y)+'</td><td>'+h.distance.toFixed(1)+'</td></tr>').join('')+'</tbody></table>' : 'No hits yet';

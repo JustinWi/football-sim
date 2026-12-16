@@ -97,6 +97,7 @@ input[type=checkbox]{width:18px;height:18px;accent-color:var(--lime)}
 #hit-list table{width:100%;border-collapse:collapse;text-align:right}th,td{padding:5px 2px}th:first-child,td:first-child{text-align:left}th{color:var(--muted)}
 dialog{background:var(--panel);color:var(--text);border:1px solid #485144;border-radius:12px;padding:0;width:min(470px,95vw);max-height:92dvh}
 dialog::backdrop{background:#090d09b8}
+.cast-list{display:grid;gap:8px;margin:12px 0}
 dialog form{display:flex;flex-direction:column;max-height:90dvh}
 .settings-body{padding:16px 20px;overflow:auto}.settings-body h3{font-size:.95rem;margin:3px 0 10px}.settings-body h3:not(:first-child){margin-top:20px}
 .fields{display:grid;grid-template-columns:1fr 1fr;gap:12px}

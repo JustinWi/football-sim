@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en" data-fill="screen"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fieldline</title>
+<style>/* Fallback for Chromium without dvh. */
+.projected-area{width:min(100vw,calc(100vh * var(--fill,1.777778)));height:min(100vh,calc(100vw / var(--fill,1.777778)))}
+html[data-fill=screen] .projected-area{width:100vw;height:100vh}</style>
+<link rel="stylesheet" href="../style.css">
+<style>body{background:#101010;overflow:hidden}
+#idle{position:fixed;inset:0;display:grid;place-items:center;color:#a4aba2;font:600 5vmin/1.3 "Inter",Arial,sans-serif}</style>
+<script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+</head><body data-presentation="">
+<div id="idle">Fieldline</div>
+<div id="corner-lights" class="projected-area frame-marks" hidden aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+<section id="projector" hidden aria-label="Projected target">
+  <div class="projected-area">
+  <svg id="projected-rings" preserveAspectRatio="none" aria-hidden="true"></svg>
+  <div id="projected-markers" aria-hidden="true"></div>
+  <div class="frame-marks" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+  <div class="projection-distance"><span>From center</span><strong id="projected-distance">—</strong> <small>in</small><span id="projected-points"></span><span id="projected-speed"></span></div>
+  <dl class="projection-stats"><div><dt>Score</dt><dd id="projected-score">0</dd></div><div><dt>Throws</dt><dd id="projected-throws">0</dd></div><div><dt>Average distance</dt><dd><span id="projected-average">—</span> <small>in</small></dd></div></dl>
+  </div>
+</section>
+<script type="module">
+import { CAST_NAMESPACE, applyFill, drawRings, paintProjection } from '../projection.js';
+const $ = id => document.getElementById(id);
+const context = cast.framework.CastReceiverContext.getInstance();
+const options = new cast.framework.CastReceiverOptions();
+options.disableIdleTimeout = true;
+options.skipPlayersLoad = true;
+options.statusText = 'Fieldline';
+options.customNamespaces = {[CAST_NAMESPACE]: cast.framework.system.MessageType.JSON};
+let rings = '', stopTimer = null;
+function show(state) {
+  document.body.dataset.presentation = state.mode;
+  applyFill(document.documentElement, state.fill);
+  $('idle').hidden = !!state.mode;
+  $('corner-lights').hidden = state.mode !== 'corners';
+  $('projector').hidden = state.mode !== 'projector';
+  const size = state.width + 'x' + state.height;
+  if (size !== rings) { rings = size; drawRings($('projected-rings'), state); }
+  paintProjection(document, state);
+}
+context.addCustomMessageListener(CAST_NAMESPACE, event => {
+  const state = event.data;
+  if (!state || state.type !== 'state') return;
+  show(state);
+  requestAnimationFrame(() => requestAnimationFrame(() =>
+    context.sendCustomMessage(CAST_NAMESPACE, event.senderId, {type:'shown', aspect:innerWidth / innerHeight})));
+});
+context.addEventListener(cast.framework.system.EventType.SENDER_CONNECTED, () => { clearTimeout(stopTimer); stopTimer = null; });
+context.addEventListener(cast.framework.system.EventType.SENDER_DISCONNECTED, () => {
+  if (context.getSenders().length) return;
+  clearTimeout(stopTimer); stopTimer = setTimeout(() => context.stop(), 60000);
+});
+context.start(options);
+</script></body></html>

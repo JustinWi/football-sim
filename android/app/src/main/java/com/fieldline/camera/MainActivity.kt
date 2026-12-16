@@ -38,6 +38,7 @@ class MainActivity : Activity() {
     private var presenting = false
     private val presentationBack = if (Build.VERSION.SDK_INT >= 33) OnBackInvokedCallback { emit("back",true) } else null
     private lateinit var web: WebView
+    private lateinit var cast: CastLink
     private lateinit var previewView: SurfaceView
     private val thread = HandlerThread("Camera2 analysis")
     private lateinit var capture: Handler
@@ -119,6 +120,8 @@ class MainActivity : Activity() {
             javaScriptEnabled = true; domStorageEnabled = true
             allowFileAccess = false; allowContentAccess = false
         }
+        cast = CastLink(this,::emit)
+        cast.start()
         web.addJavascriptInterface(Bridge(),"FieldlineCamera")
         web.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
@@ -132,7 +135,7 @@ class MainActivity : Activity() {
                 if (uri.scheme != "https" || uri.authority != "fieldline.invalid") return response("text/plain",null)
                 return try {
                     when (val path = uri.path) {
-                        "/index.html","/app.js","/vision.js","/style.css" -> response(when(path) {
+                        "/index.html","/app.js","/projection.js","/vision.js","/style.css" -> response(when(path) {
                             "/index.html" -> "text/html"; "/style.css" -> "text/css"; else -> "text/javascript"
                         },assets.open(path.drop(1)).use { it.readBytes() })
                         "/preview" -> response("application/octet-stream",preview)
@@ -218,6 +221,12 @@ class MainActivity : Activity() {
         }
     }
     private inner class Bridge {
+        @JavascriptInterface fun castAvailable() = cast.available
+        @JavascriptInterface fun castDevices(on: Boolean) { runOnUiThread { cast.discover(on) } }
+        @JavascriptInterface fun castSelect(id: String) { runOnUiThread { cast.select(id) } }
+        @JavascriptInterface fun castStop() { runOnUiThread { cast.stop() } }
+        @JavascriptInterface fun castSend(message: String) { runOnUiThread { cast.send(message) } }
+        @JavascriptInterface fun version(): String = BuildConfig.VERSION_NAME
         @JavascriptInterface fun previewRect(left: Int, top: Int, width: Int, height: Int, corners: Boolean) {
             runOnUiThread {
                 (previewView.parent as? FrameLayout)?.setBackgroundColor(if (corners) Color.rgb(16,19,41) else Color.rgb(20,23,21))
@@ -362,6 +371,7 @@ class MainActivity : Activity() {
     }
     override fun onStop() {
         super.onStop(); foreground = false
+        cast.discover(false)
         if (openToken >= 0 && permissionStart == null) {
             reconnect = true
             capture.post { camera.stop(); resetTracking() }
@@ -376,6 +386,7 @@ class MainActivity : Activity() {
         getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(displays)
         previewView.visibility = View.INVISIBLE
         capture.post { camera.close(); resetTracking(); store.close(); thread.quitSafely() }
+        cast.close()
         finishZip(false); web.removeJavascriptInterface("FieldlineCamera"); web.destroy(); super.onDestroy()
     }
 }
