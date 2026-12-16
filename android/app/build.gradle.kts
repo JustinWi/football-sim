@@ -34,7 +34,7 @@ tasks.named("preBuild") { dependsOn(webAssets) }
 tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Assets") }.configureEach { dependsOn(webAssets) }
 tasks.matching { it.name.endsWith("UnitTestJavaRes") }.configureEach { dependsOn(parityVectors) }
 dependencies {
-    implementation("com.google.android.gms:play-services-cast-framework:23.0.0")
+    implementation("com.google.android.gms:play-services-cast-framework:22.3.1")
     implementation("androidx.mediarouter:mediarouter:1.9.0")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250517")
