@@ -2,8 +2,10 @@ package com.fieldline.camera
 
 import android.app.Activity
 import android.content.Context
+import androidx.mediarouter.media.MediaRouteSelector
 import androidx.mediarouter.media.MediaRouter
 import com.google.android.gms.cast.Cast
+import com.google.android.gms.cast.CastMediaControlIntent
 import com.google.android.gms.cast.framework.CastContext
 import com.google.android.gms.cast.framework.CastOptions
 import com.google.android.gms.cast.framework.CastSession
@@ -33,6 +35,9 @@ internal class CastLink(private val activity: Activity, private val emit: (Strin
     private var session: CastSession? = null
     private var router: MediaRouter? = null
     private var discovering = false
+    private val anyCastSelector = MediaRouteSelector.Builder()
+        .addControlCategory(CastMediaControlIntent.categoryForCast(CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID))
+        .build()
     val available get() = castContext != null
 
     private val messages = Cast.MessageReceivedCallback { _, namespace, message ->
@@ -72,18 +77,27 @@ internal class CastLink(private val activity: Activity, private val emit: (Strin
         val r = router ?: MediaRouter.getInstance(activity).also { router = it }
         if (on != discovering) {
             discovering = on
-            if (on) r.addCallback(selector, routes, MediaRouter.CALLBACK_FLAG_REQUEST_DISCOVERY or MediaRouter.CALLBACK_FLAG_PERFORM_ACTIVE_SCAN)
-            else r.removeCallback(routes)
+            if (on) {
+                val combined = MediaRouteSelector.Builder().addSelector(selector).addSelector(anyCastSelector).build()
+                r.addCallback(combined, routes, MediaRouter.CALLBACK_FLAG_REQUEST_DISCOVERY or MediaRouter.CALLBACK_FLAG_PERFORM_ACTIVE_SCAN)
+            } else r.removeCallback(routes)
         }
         if (on) devices()
+    }
+    fun restartDiscovery() {
+        if (!discovering) return
+        discover(false)
+        discover(true)
     }
     private fun devices() {
         val r = router ?: return
         val selector = castContext?.mergedSelector ?: return
         val list = JSONArray()
         for (route in r.routes) {
-            if (!route.isDefault && !route.isBluetooth && route.isEnabled && route.matchesSelector(selector))
-                list.put(obj("id" to route.id, "name" to route.name, "selected" to route.isSelected))
+            if (route.isDefault || route.isBluetooth || !route.isEnabled) continue
+            val ready = route.matchesSelector(selector)
+            if (ready || route.matchesSelector(anyCastSelector))
+                list.put(obj("id" to route.id, "name" to route.name, "selected" to (ready && route.isSelected), "ready" to ready))
         }
         emit("castDevices", list)
     }

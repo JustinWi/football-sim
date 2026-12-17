@@ -1,4 +1,4 @@
-import { ringScores, targetRadius } from './vision.js';
+import { inches, ringScores, targetRadius } from './vision.js';
 
 export const CAST_NAMESPACE = 'urn:x-cast:com.fieldline.target';
 
@@ -32,9 +32,51 @@ export function drawMarkers(container, hits) {
   container.replaceChildren(...hits.map(hit => {
     const mark = container.ownerDocument.createElement('span');
     mark.className = 'marker'; mark.textContent = hit.id;
+    mark.dataset.id = hit.id;
+    if (hit.off) mark.classList.add('off');
+    if (hit.moved) mark.classList.add('moved');
     mark.style.left = percent(hit.point.x); mark.style.top = percent(hit.point.y);
     return mark;
   }));
+}
+
+export function diagnoseCorrections(pairs, settings) {
+  const count = pairs.length;
+  let verdict = 'Move 3+ throws to diagnose.';
+  if (!count) return {count,offset:{x:null,y:null},scale:{x:null,y:null},
+    rms:{raw:null,afterShift:null,afterScale:null},verdict};
+
+  const samples = pairs.map(p => ({d:inches(p.detected,settings),a:inches(p.actual,settings)}));
+  const mean = fn => samples.reduce((sum,p) => sum + fn(p),0)/count;
+  const offset = {}, scale = {}, center = {};
+  for (const axis of ['x','y']) {
+    center[axis] = mean(p => p.d[axis]);
+    const actualCenter = mean(p => p.a[axis]);
+    offset[axis] = actualCenter - center[axis];
+    const values = samples.map(p => p.d[axis]);
+    scale[axis] = Math.max(...values) - Math.min(...values) < 2 ? null :
+      mean(p => (p.d[axis]-center[axis])*(p.a[axis]-actualCenter)) /
+      mean(p => (p.d[axis]-center[axis])**2);
+  }
+  const rms = residual => Math.sqrt(mean(p => residual(p,'x')**2 + residual(p,'y')**2));
+  const error = (p,k) => p.a[k]-p.d[k];
+  const shifted = (p,k) => error(p,k)-offset[k];
+  const raw = rms(error), afterShift = rms(shifted);
+  const afterScale = rms((p,k) => shifted(p,k)-((scale[k] ?? 1)-1)*(p.d[k]-center[k]));
+  if (count >= 3) {
+    if (raw < 2) verdict = 'Detections are within 2 in.';
+    else if (Object.values(scale).some(s => s !== null && Math.abs(s-1) > 0.15) && afterScale < 0.6*afterShift) {
+      verdict = `Proportion: X ×${(scale.x ?? 1).toFixed(1)}, Y ×${(scale.y ?? 1).toFixed(1)}. Check width, height and corners.`;
+    } else if (afterShift < 0.5*raw) {
+      const directions = [];
+      if (Math.abs(offset.x) >= 0.5) directions.push(Math.abs(offset.x).toFixed(1)+' in '+(offset.x > 0 ? 'left' : 'right'));
+      if (Math.abs(offset.y) >= 0.5) directions.push(Math.abs(offset.y).toFixed(1)+' in '+(offset.y < 0 ? 'high' : 'low'));
+      verdict = 'Shift: detections '+directions.join(', ')+'. Set corners again.';
+    } else verdict = `Angle: error varies by spot (${afterScale.toFixed(1)} in RMS). Likely camera angle or bounce timing.`;
+  }
+  const round = n => n === null ? null : Math.round(n*10)/10 || 0;
+  return {count,offset:{x:round(offset.x),y:round(offset.y)},scale:{x:round(scale.x),y:round(scale.y)},
+    rms:{raw:round(raw),afterShift:round(afterShift),afterScale:round(afterScale)},verdict};
 }
 
 export function renderSpeed(container, speed) {
@@ -55,7 +97,8 @@ export function projectionState({mode, fill, settings, hits, totalScore, hitCoun
   const speed = s => s ? {mph:s.mph ?? null, reason:s.reason ?? null, method:s.method ?? null,
     confidence:s.confidence ?? null, throwFps:s.throwFps ?? null} : null;
   return {type:'state', mode, fill, width:settings.width, height:settings.height,
-    hits:hits.map(h => ({id:h.id, point:{x:h.point.x, y:h.point.y}})),
+    hits:hits.map(h => ({id:h.id, point:{x:h.point.x, y:h.point.y},
+      ...(h.off && {off:true}), ...(h.moved && {moved:true})})),
     newest:newest ? {distance:newest.distance, score:newest.score, speed:speed(newest.speed)} : null,
     score:totalScore, throws:hitCount, average:hitCount ? totalDistance/hitCount : null};
 }

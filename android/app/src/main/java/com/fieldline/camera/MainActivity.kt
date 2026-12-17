@@ -2,7 +2,9 @@ package com.fieldline.camera
 
 import android.Manifest
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ContentValues
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -12,6 +14,7 @@ import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.os.*
 import android.provider.MediaStore
+import android.provider.Settings
 import android.util.Base64
 import android.view.View
 import android.view.SurfaceView
@@ -222,7 +225,22 @@ class MainActivity : Activity() {
     }
     private inner class Bridge {
         @JavascriptInterface fun castAvailable() = cast.available
-        @JavascriptInterface fun castDevices(on: Boolean) { runOnUiThread { cast.discover(on) } }
+        @JavascriptInterface fun castDevices(on: Boolean) { runOnUiThread {
+            if (on && Build.VERSION.SDK_INT >= 37 && checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK") != PackageManager.PERMISSION_GRANTED)
+                requestPermissions(arrayOf("android.permission.ACCESS_LOCAL_NETWORK"), 2)
+            cast.discover(on)
+        } }
+        @JavascriptInterface fun castMirror() { runOnUiThread {
+            try {
+                startActivity(Intent(Settings.ACTION_CAST_SETTINGS))
+            } catch (_: ActivityNotFoundException) {
+                try {
+                    startActivity(Intent("android.settings.WIFI_DISPLAY_SETTINGS"))
+                } catch (_: ActivityNotFoundException) {
+                    emit("castMirror", false)
+                }
+            }
+        } }
         @JavascriptInterface fun castSelect(id: String) { runOnUiThread { cast.select(id) } }
         @JavascriptInterface fun castStop() { runOnUiThread { cast.stop() } }
         @JavascriptInterface fun castSend(message: String) { runOnUiThread { cast.send(message) } }
@@ -353,6 +371,10 @@ class MainActivity : Activity() {
     }
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code,permissions,results)
+        if (code == 2) {
+            if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) cast.restartDiscovery()
+            else emit("castDenied", true)
+        }
         if (code == 1) {
             val start = permissionStart ?: return
             permissionStart = null

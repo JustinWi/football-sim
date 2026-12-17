@@ -32,8 +32,8 @@ android {
         applicationId = "com.fieldline.camera"
         minSdk = 29
         targetSdk = 37
-        versionCode = 10
-        versionName = "1.8.1"
+        versionCode = 11
+        versionName = "1.9.0"
         buildConfigField("String", "CAST_APP_ID", "\"$castAppId\"")
     }
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/webAssets").get().asFile)

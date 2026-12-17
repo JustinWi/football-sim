@@ -90,6 +90,14 @@ input[type=checkbox]{width:18px;height:18px;accent-color:var(--lime)}
 .target-map:before{width:1px;height:100%;left:50%}.target-map:after{width:100%;height:1px;top:50%}
 .bullseye{position:absolute;top:50%;left:50%;width:14%;aspect-ratio:1;transform:translate(-50%,-50%);box-shadow:0 0 0 8px #accd8a14}
 .marker{position:absolute;z-index:1;background:#ffb071;color:#251b12;min-width:18px;height:18px;border-radius:50%;display:grid;place-items:center;font:700 10px var(--mono);transform:translate(-50%,-50%);border:1px solid #ffdfc2}
+#markers{position:absolute;inset:0;pointer-events:none}
+#projected-markers .marker,#markers .marker{pointer-events:auto;cursor:pointer}
+.marker::after{content:'';position:absolute;left:50%;top:50%;width:44px;height:44px;transform:translate(-50%,-50%)}
+.marker.off{opacity:.35;text-decoration:line-through}
+.marker.moved{outline:2px dashed #7bffb0;outline-offset:2px}
+#hit-list tr.off{opacity:.45;text-decoration:line-through}
+#hit-edit .hint,#cast-picker .hint{margin:12px 18px}
+.move-hint{position:absolute;top:16%;left:50%;transform:translateX(-50%);z-index:3;margin:0;padding:8px 14px;border-radius:6px;background:#101329;color:white;text-align:center;pointer-events:none}
 .map-flash{animation:flash .42s ease-out}@keyframes flash{from{box-shadow:inset 0 0 0 5px var(--lime)}to{box-shadow:inset 0 0 0 0 transparent}}
 .hit-readout,#hit-list{padding:12px 16px;font: .78rem/1.6 var(--mono);color:#c3cebb}
 .hit-readout{border-top:1px solid var(--edge)}
@@ -97,7 +105,7 @@ input[type=checkbox]{width:18px;height:18px;accent-color:var(--lime)}
 #hit-list table{width:100%;border-collapse:collapse;text-align:right}th,td{padding:5px 2px}th:first-child,td:first-child{text-align:left}th{color:var(--muted)}
 dialog{background:var(--panel);color:var(--text);border:1px solid #485144;border-radius:12px;padding:0;width:min(470px,95vw);max-height:92dvh}
 dialog::backdrop{background:#090d09b8}
-.cast-list{display:grid;gap:8px;margin:12px 0}
+.cast-list{display:grid;gap:8px;margin:12px 18px}
 dialog form{display:flex;flex-direction:column;max-height:90dvh}
 .settings-body{padding:16px 20px;overflow:auto}.settings-body h3{font-size:.95rem;margin:3px 0 10px}.settings-body h3:not(:first-child){margin-top:20px}
 .fields{display:grid;grid-template-columns:1fr 1fr;gap:12px}

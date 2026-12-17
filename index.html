@@ -92,6 +92,7 @@
   <div class="projected-area">
   <svg id="projected-rings" preserveAspectRatio="none" aria-hidden="true"></svg>
   <div id="projected-markers" aria-hidden="true"></div>
+  <p id="move-hint" class="move-hint" hidden></p>
   <div class="frame-marks" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
   <div class="projection-distance"><span>From center</span><strong id="projected-distance">—</strong> <small>in</small><span id="projected-points"></span><span id="projected-speed"></span></div>
   <div class="projection-actions"><i id="tracking-dot" role="img" aria-label="No tracking frames"></i>
@@ -103,6 +104,11 @@
   <dl class="projection-stats"><div><dt>Score</dt><dd id="projected-score">0</dd></div><div><dt>Throws</dt><dd id="projected-throws">0</dd></div><div><dt>Average distance</dt><dd><span id="projected-average">—</span> <small>in</small></dd></div></dl>
   </div>
 </section>
+<dialog id="hit-edit" aria-labelledby="hit-edit-heading">
+  <div class="panel-title"><h2 id="hit-edit-heading">Throw</h2><button id="hit-edit-close" class="secondary">Close</button></div>
+  <p class="hint" id="hit-edit-info"></p><p class="hint" id="hit-diagnosis"></p>
+  <div class="dialog-actions"><button id="hit-undo" class="secondary" hidden>Undo</button><button id="hit-off" class="secondary">Not a throw</button><button id="hit-move">Move</button></div>
+</dialog>
 <dialog id="review" aria-labelledby="review-heading">
   <div class="panel-title"><h2 id="review-heading">Throw review</h2><button id="review-close" class="secondary">Close</button></div>
   <div class="panel-body"><label for="throw-select">Recorded throw</label><select id="throw-select"></select>
@@ -126,7 +132,7 @@
 </dialog>
 <dialog id="cast-picker" aria-labelledby="cast-heading"><div class="panel-title"><h2 id="cast-heading">Cast to a TV</h2><button id="cast-close" class="secondary">Close</button></div>
   <div id="cast-list" class="cast-list"></div><p class="hint" id="cast-empty">Looking for TVs on this Wi-Fi.</p>
-  <div class="dialog-actions"><button id="cast-stop" class="secondary" hidden>Stop casting</button></div></dialog>
+  <div class="dialog-actions"><button id="cast-mirror" class="secondary">Mirror screen</button><button id="cast-stop" class="secondary" hidden>Stop casting</button></div></dialog>
 <dialog id="settings"><form id="settings-form"><div class="panel-title"><h2>Settings</h2><button type="button" id="close-settings" class="icon-btn" aria-label="Close settings"><svg><use href="#i-x"/></svg></button></div>
   <div class="settings-body"><h3>Target dimensions</h3><div class="fields" id="dimensions"></div>
     <h3>Ball speed (experimental)</h3><div class="fields" id="speed-settings">

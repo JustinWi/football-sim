@@ -21,6 +21,8 @@ In **Projector mode**, tap **Cast** and pick the TV. With **Full screen** select
 
 Builds with an empty receiver ID hide the Cast button. To enable it, register `https://justinwi.github.io/football-sim/cast/receiver.html` as a Custom Receiver in the Google Cast SDK console, then put its app ID in `fieldlineCastAppId` in `android/gradle.properties`.
 
+For a TV listed as “not set up”, publish the receiver or add the TV’s serial number as a test device in the Cast SDK console. **Mirror screen** opens Android’s screen casting as a fallback.
+
 ### Camera and debug readings
 
 - In **Camera** and **Calibrate**, look for sharp detail in the feed. The footer shows the native preview resolution.
@@ -51,6 +53,8 @@ From `android/` run `sh gradlew testDebugUnitTest assembleDebug` (Windows: `.\gr
 5. In **Play**, allow a moment for the empty scene to initialize. Throw one ball at a time. The camera view outlines the calibrated surface. The map flashes on impact and numbers the last ten hits. X is positive to the right, Y is positive upward, and distance is measured from the bullseye, all in inches. Debug overlay shows the selected motion blob, its recent track and the most recent estimated impact in the camera image. Play requests a screen wake lock while tracking on supported devices.
 
 Settings, the optional hue and saved calibrations live in this browser’s local storage. Hit history is session-only. Changing cameras, recalibrating or changing target dimensions clears the history.
+
+**Fix a throw.** Tap a marker on the projected target or the Play map. Choose **Not a throw** to exclude a false detection, or **Move** and tap where the ball hit. After three moved throws, the verdict line reports whether the detections are close or the errors suggest a shift, a scale mismatch, or a camera-angle issue. The exported session includes the corrections and verdict.
 
 ## Detection settings
 
