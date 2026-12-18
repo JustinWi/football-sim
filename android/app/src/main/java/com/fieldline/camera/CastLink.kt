@@ -5,7 +5,11 @@ import android.content.Context
 import androidx.mediarouter.media.MediaRouteSelector
 import androidx.mediarouter.media.MediaRouter
 import com.google.android.gms.cast.Cast
+import com.google.android.gms.cast.CastDevice
 import com.google.android.gms.cast.CastMediaControlIntent
+import com.google.android.gms.cast.MediaInfo
+import com.google.android.gms.cast.MediaLoadRequestData
+import com.google.android.gms.cast.MediaMetadata
 import com.google.android.gms.cast.framework.CastContext
 import com.google.android.gms.cast.framework.CastOptions
 import com.google.android.gms.cast.framework.CastSession
@@ -21,7 +25,7 @@ const val CAST_NAMESPACE = "urn:x-cast:com.fieldline.target"
 class CastOptionsProvider : OptionsProvider {
     override fun getCastOptions(context: Context): CastOptions = CastOptions.Builder()
         .setReceiverApplicationId(BuildConfig.CAST_APP_ID)
-        .setSupportedNamespaces(listOf(CAST_NAMESPACE))
+        // The context also selects the Default Media Receiver, which has no Fieldline namespace.
         .setStopReceiverApplicationWhenEndingSession(true)
         .setResumeSavedSession(false)
         .setEnableReconnectionService(false)
@@ -35,6 +39,10 @@ internal class CastLink(private val activity: Activity, private val emit: (Strin
     private var session: CastSession? = null
     private var router: MediaRouter? = null
     private var discovering = false
+    private var picture = false
+    private var nextRoute: Pair<String, Boolean>? = null
+    private val appSelector by lazy { MediaRouteSelector.Builder()
+        .addControlCategory(CastMediaControlIntent.categoryForCast(BuildConfig.CAST_APP_ID)).build() }
     private val anyCastSelector = MediaRouteSelector.Builder()
         .addControlCategory(CastMediaControlIntent.categoryForCast(CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID))
         .build()
@@ -78,7 +86,8 @@ internal class CastLink(private val activity: Activity, private val emit: (Strin
         if (on != discovering) {
             discovering = on
             if (on) {
-                val combined = MediaRouteSelector.Builder().addSelector(selector).addSelector(anyCastSelector).build()
+                // mergedSelector follows the current app id, which is the Default Media Receiver during a picture session.
+                val combined = MediaRouteSelector.Builder().addSelector(selector).addSelector(appSelector).addSelector(anyCastSelector).build()
                 r.addCallback(combined, routes, MediaRouter.CALLBACK_FLAG_REQUEST_DISCOVERY or MediaRouter.CALLBACK_FLAG_PERFORM_ACTIVE_SCAN)
             } else r.removeCallback(routes)
         }
@@ -91,40 +100,73 @@ internal class CastLink(private val activity: Activity, private val emit: (Strin
     }
     private fun devices() {
         val r = router ?: return
-        val selector = castContext?.mergedSelector ?: return
         val list = JSONArray()
         for (route in r.routes) {
             if (route.isDefault || route.isBluetooth || !route.isEnabled) continue
-            val ready = route.matchesSelector(selector)
+            if (CastDevice.getFromBundle(route.extras)?.hasCapability(CastDevice.CAPABILITY_VIDEO_OUT) != true) continue
+            val ready = route.matchesSelector(appSelector)
             if (ready || route.matchesSelector(anyCastSelector))
                 list.put(obj("id" to route.id, "name" to route.name, "selected" to (ready && route.isSelected), "ready" to ready))
         }
         emit("castDevices", list)
     }
-    fun select(id: String) { router?.routes?.firstOrNull { it.id == id }?.select() }
+    fun select(id: String) = selectRoute(id, false)
+    fun selectPicture(id: String) = selectRoute(id, true)
+    private fun selectRoute(id: String, asPicture: Boolean) {
+        val context = castContext ?: return
+        val route = router?.routes?.firstOrNull { it.id == id } ?: return
+        if (session != null) {
+            if (route.isSelected && picture == asPicture) return
+            nextRoute = id to asPicture
+            stop()
+            return
+        }
+        if (asPicture) {
+            picture = true
+            context.setReceiverApplicationId(CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID)
+        } else restoreAppId()
+        route.select()
+    }
+    private fun restoreAppId() {
+        if (!picture) return
+        picture = false
+        castContext?.setReceiverApplicationId(BuildConfig.CAST_APP_ID)
+    }
+    fun showPicture(url: String) {
+        if (!picture) return
+        runCatching {
+            val media = MediaInfo.Builder(url).setContentType("image/png").setStreamType(MediaInfo.STREAM_TYPE_NONE)
+                .setMetadata(MediaMetadata(MediaMetadata.MEDIA_TYPE_PHOTO)).build()
+            session?.remoteMediaClient?.load(MediaLoadRequestData.Builder().setMediaInfo(media).build())
+        }
+    }
     fun stop() { castContext?.sessionManager?.endCurrentSession(true) }
     fun send(message: String) {
         session?.takeIf { it.isConnected }?.let { runCatching { it.sendMessage(CAST_NAMESPACE, message) } }
     }
     private fun attach(s: CastSession) {
         session = s
-        runCatching { s.setMessageReceivedCallbacks(CAST_NAMESPACE, messages) }
+        if (!picture) runCatching { s.setMessageReceivedCallbacks(CAST_NAMESPACE, messages) }
         state("connected", s)
     }
     private fun detach(next: String) {
-        session?.let { runCatching { it.removeMessageReceivedCallbacks(CAST_NAMESPACE) } }
+        if (!picture) session?.let { runCatching { it.removeMessageReceivedCallbacks(CAST_NAMESPACE) } }
         session = null
+        restoreAppId()
         emit("cast", obj("state" to next, "name" to null))
         if (discovering) devices()
+        nextRoute?.let { (id, asPicture) -> nextRoute = null; selectRoute(id, asPicture) }
     }
-    private fun state(name: String, s: CastSession) = emit("cast", obj("state" to name, "name" to s.castDevice?.friendlyName))
+    private fun state(name: String, s: CastSession) = emit("cast", obj("state" to name, "name" to s.castDevice?.friendlyName, "picture" to picture))
     fun close() {
+        nextRoute = null
         discover(false)
         castContext?.sessionManager?.let {
             it.removeSessionManagerListener(sessions, CastSession::class.java)
             it.endCurrentSession(true)
         }
         session = null
+        restoreAppId()
         castContext = null
     }
 }

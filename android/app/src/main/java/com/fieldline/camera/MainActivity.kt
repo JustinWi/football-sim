@@ -11,15 +11,18 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.*
 import android.provider.MediaStore
 import android.provider.Settings
+import android.speech.tts.TextToSpeech
 import android.util.Base64
 import android.view.View
 import android.view.SurfaceView
 import android.view.SurfaceHolder
 import android.view.Gravity
+import android.view.KeyEvent
 import android.widget.FrameLayout
 import android.view.WindowInsets
 import android.view.WindowInsetsController
@@ -32,7 +35,9 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.OutputStream
+import java.net.Inet4Address
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import kotlin.math.*
 
 class MainActivity : Activity() {
@@ -47,6 +52,27 @@ class MainActivity : Activity() {
     private lateinit var capture: Handler
     private lateinit var camera: CameraSource
     private lateinit var store: FrameStore
+    @Volatile private var calibrating = false
+    @Volatile private var rewind: RewindStore? = null
+    private val rewindIO = Executors.newSingleThreadExecutor()
+    private val log by lazy { CalibrationLog(this,{ rewind },{ emit("notice",it) }) }
+    private var tts: TextToSpeech? = null
+    private var speechReady = false
+    private var latestSpeech: String? = null
+    private val pictureIO = Executors.newSingleThreadExecutor()
+    private var pictureServer: PictureServer? = null
+    private var pictureSession = false
+    @Volatile private var pictureGeneration = 0
+    private var latestPicture: ByteArray? = null
+    private val pictureHandler = Handler(Looper.getMainLooper())
+    private var nextPictureAt = 0L
+    private val loadPicture = Runnable {
+        val png = latestPicture ?: return@Runnable
+        val url = pictureServer?.put(png) ?: return@Runnable
+        latestPicture = null
+        nextPictureAt = SystemClock.uptimeMillis()+700
+        cast.showPicture(url)
+    }
     private var analyzer: Analyzer? = null
     private var config: JSONObject? = null
     private var generation = -1
@@ -142,6 +168,10 @@ class MainActivity : Activity() {
                             "/index.html" -> "text/html"; "/style.css" -> "text/css"; else -> "text/javascript"
                         },assets.open(path.drop(1)).use { it.readBytes() })
                         "/preview" -> response("application/octet-stream",preview)
+                        "/rewind" -> {
+                            val raw = uri.getQueryParameter("id")?.toLongOrNull()?.let { rewind?.readRaw(it) }
+                            response("image/jpeg",raw?.let { rgb565Jpeg(it.width,it.height,it.rgb565) })
+                        }
                         "/frame","/candidates" -> {
                             val meta = path == "/candidates"
                             val id = uri.getQueryParameter("id")?.toLongOrNull()
@@ -168,7 +198,59 @@ class MainActivity : Activity() {
     private fun emit(name: String, value: Any) {
         val json = if (value is String) JSONObject.quote(value) else value.toString()
         runOnUiThread {
-            if (!isDestroyed) web.evaluateJavascript("window.fieldlineEvent?.("+JSONObject.quote(name)+","+json+")",null)
+            if (!isDestroyed) {
+                if (name == "cast" && value is JSONObject)
+                    pictureSession(value.optString("state") == "connected" && value.optBoolean("picture"))
+                web.evaluateJavascript("window.fieldlineEvent?.("+JSONObject.quote(name)+","+json+")",null)
+            }
+        }
+    }
+    private fun pictureSession(on: Boolean) {
+        if (pictureSession == on) return
+        pictureSession = on
+        val token = ++pictureGeneration
+        pictureHandler.removeCallbacks(loadPicture)
+        latestPicture = null; nextPictureAt = 0L
+        pictureServer?.close(); pictureServer = null
+        if (!on) return
+        pictureIO.execute {
+            val server = runCatching {
+                val cm = getSystemService(ConnectivityManager::class.java)
+                val address = cm?.getLinkProperties(cm.activeNetwork)?.linkAddresses?.map { it.address }
+                    ?.filterIsInstance<Inet4Address>()?.firstOrNull { !it.isLoopbackAddress }
+                address?.let { PictureServer(it) }
+            }.getOrNull()
+            runOnUiThread {
+                if (isDestroyed || token != pictureGeneration) server?.close()
+                else if (server == null) emit("notice","Connect the phone to the TV's Wi-Fi.")
+                else { pictureServer = server; loadPicture.run() }
+            }
+        }
+    }
+    @Synchronized private fun setCalibration(on: Boolean) {
+        if (calibrating == on || (on && isDestroyed)) return
+        if (on) {
+            rewind = RewindStore(File(cacheDir,"rewind"),rewindIO)
+            log.start()
+            calibrating = true
+        } else {
+            calibrating = false
+            log.finish()
+            rewind?.close(); rewind = null
+        }
+    }
+    private fun say(text: String) {
+        latestSpeech = text
+        if (tts == null) {
+            tts = TextToSpeech(this) { status -> runOnUiThread {
+                if (!isDestroyed) {
+                    speechReady = status == TextToSpeech.SUCCESS
+                    if (speechReady) latestSpeech?.let { say(it) }
+                }
+            } }
+        } else if (speechReady) {
+            tts?.speak(text,TextToSpeech.QUEUE_FLUSH,null,"fieldline")
+            latestSpeech = null
         }
     }
     private fun flush() {
@@ -190,6 +272,7 @@ class MainActivity : Activity() {
         val candidates = ArrayList<Candidate>()
         val data = engine.frame(rgba,time,change,candidates)
         val frameId = store.add(time,w,h,rgba,candidates)
+        if (calibrating) rewind?.add(time,w,h,rgba)
         val track = engine.tracker.track
         data.put("id",frameId).put("time",time).put("displayChangedAt",change ?: JSONObject.NULL)
         // Transfer track deltas. A streak's first endpoint can change on the second sample.
@@ -224,6 +307,27 @@ class MainActivity : Activity() {
         }
     }
     private inner class Bridge {
+        @JavascriptInterface fun calibrating(on: Boolean) = setCalibration(on)
+        @JavascriptInterface fun calibrationEvent(json: String, clipFrom: Double, clipTo: Double, source: String): Int =
+            if (this@MainActivity.calibrating) log.event(json,clipFrom,clipTo,source) else -1
+        @JavascriptInterface fun rewindFrames(since: Double): String {
+            val frames = JSONArray()
+            rewind?.frames(since)?.forEach { frames.put(obj("id" to it.id,"time" to it.time,"width" to it.width,"height" to it.height)) }
+            return frames.toString()
+        }
+        @JavascriptInterface fun rewindHold(on: Boolean) { rewind?.hold(on) }
+        @JavascriptInterface fun speak(text: String) { runOnUiThread { if (!isDestroyed) say(text) } }
+        @JavascriptInterface fun castPicture(id: String) { runOnUiThread { cast.selectPicture(id) } }
+        @JavascriptInterface fun castImage(base64: String) {
+            val token = pictureGeneration
+            val png = runCatching { Base64.decode(base64,Base64.NO_WRAP) }.getOrNull() ?: return
+            runOnUiThread {
+                if (!pictureSession || token != pictureGeneration) return@runOnUiThread
+                latestPicture = png
+                pictureHandler.removeCallbacks(loadPicture)
+                if (pictureServer != null) pictureHandler.postAtTime(loadPicture,nextPictureAt)
+            }
+        }
         @JavascriptInterface fun castAvailable() = cast.available
         @JavascriptInterface fun castDevices(on: Boolean) { runOnUiThread {
             if (on && Build.VERSION.SDK_INT >= 37 && checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK") != PackageManager.PERMISSION_GRANTED)
@@ -387,6 +491,14 @@ class MainActivity : Activity() {
     override fun onBackPressed() {
         if (presenting) emit("back",true) else super.onBackPressed()
     }
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (calibrating && (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP || event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0)
+                emit("key",if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP) "missed" else "reject")
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
     override fun onResume() {
         super.onResume(); displayRotation = currentRotation(); foreground = true; web.onResume()
         if (reconnect) { reconnect = false; emit("reconnect",true) }
@@ -409,6 +521,9 @@ class MainActivity : Activity() {
         previewView.visibility = View.INVISIBLE
         capture.post { camera.close(); resetTracking(); store.close(); thread.quitSafely() }
         cast.close()
+        pictureSession(false); pictureIO.shutdown()
+        setCalibration(false); log.close(); rewindIO.shutdown()
+        tts?.shutdown(); tts = null
         finishZip(false); web.removeJavascriptInterface("FieldlineCamera"); web.destroy(); super.onDestroy()
     }
 }

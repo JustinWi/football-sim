@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { CAST_NAMESPACE, diagnoseCorrections, drawMarkers, projectionState, renderSpeed } from '../projection.js';
 // The directory test command runs the entry point in test/package.json.
 import './vision.test.mjs';
+import './calibration.test.mjs';
 
 const read = path => readFileSync(new URL('../'+path,import.meta.url),'utf8');
 const camera = 'android/app/src/main/java/com/fieldline/camera/';

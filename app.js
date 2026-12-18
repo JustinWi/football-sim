@@ -1,5 +1,5 @@
 import { analysisToDisplay, calibrateCamera, calibrationFits, defaults, estimateSpeed, frameAspectMismatch, homography, hue, inches, project, scoreDistance, validQuad } from './vision.js';
-import { applyFill, drawRings, drawMarkers, renderSpeed, projectionState, paintProjection, diagnoseCorrections } from './projection.js';
+import { applyFill, drawRings, drawMarkers, renderSpeed, projectionState, paintProjection, paintProjectionCanvas, diagnoseCorrections, fitCorrections, applyCorrection } from './projection.js';
 
 const $ = id => document.getElementById(id);
 const video = $('video'), stage = $('stage'), overlay = $('overlay'), source = $('source');
@@ -69,10 +69,14 @@ if (!['screen','16:9','4:3'].includes(fill)) fill = 'screen';
 if (!Number.isFinite(color) || color < 0 || color >= 360) color = null;
 let hits = [], hitCount = 0, totalScore = 0, totalDistance = 0, lastImpact = null, impactTrack = null, result = null;
 let removed = 0, editingHit = null, movingHit = null;
+let calibrating = false, pending = null, promptTimer = null, fit = null;
+let markerDrag = null, suppressDragClick = false;
+let rewindFrames = null, rewindTapped = false;
 const edits = new Map();
 let presentation = '', displayChangedAt = null, frameTimeout = null;
 let castReady = !!native?.castAvailable?.(), castState = 'off', castName = '', castAspect = null, castSent = null, castRoutes = [];
 let castTimer, castTimedOut = false, castDenied = false;
+let castPicture = false, castCanvas = null;
 let worker = null, generation = 0, frameId = null, lastVideoTime = -1, fallbackDelivery, lastCaptureTime = null;
 let useVideoCallback = false;
 let lock = null, lockEpoch = 0;
@@ -219,9 +223,11 @@ function setFrameStatus(active) {
   markDisplayChange();
 }
 function setPresentation(mode) {
+  if (mode !== 'projector' && calibrating) setCalibrating(false);
   cancelMove();
   $('move-hint').hidden = true;
   presentation = mode;
+  updateCalibrationControls();
   native?.fullscreen(!!mode);
   document.body.dataset.presentation = mode;
   $('projector').hidden = mode !== 'projector';
@@ -266,6 +272,7 @@ function exitPresentation() {
 }
 $('open-projector').onclick = () => enterProjector();
 $('projector').onclick = event => {
+  if (suppressDragClick) return;
   const marker = event.target.closest('.marker[data-id]');
   if (marker) return openHitEditor(marker);
   if (event.target.closest('#setup-projection')) {
@@ -295,8 +302,8 @@ function renderCastPicker() {
     const button = document.createElement('button');
     button.className = 'secondary';
     if (route.ready === false) {
-      button.disabled = true;
-      button.textContent = route.name + ' · not set up';
+      button.textContent = route.name + ' · picture only';
+      button.onclick = () => { native.castPicture(route.id); $('cast-picker').close(); };
       return button;
     }
     button.textContent = route.name;
@@ -307,7 +314,7 @@ function renderCastPicker() {
   const empty = $('cast-empty');
   empty.hidden = !castDenied && castRoutes.some(route => route.ready !== false);
   if (castDenied) empty.textContent = 'Allow Nearby devices to find TVs.';
-  else if (castRoutes.length) empty.textContent = "TV found, but Fieldline isn't enabled on it. Use Mirror screen.";
+  else if (castRoutes.length) empty.textContent = 'Picture only until Fieldline is enabled on the TV.';
   else empty.textContent = castTimedOut ? 'No TVs found. Use Mirror screen.' : 'Looking for TVs on this Wi-Fi.';
   $('cast-mirror').hidden = !native?.castMirror;
   $('cast-stop').hidden = castState !== 'connected';
@@ -329,7 +336,7 @@ document.addEventListener('fullscreenchange',() => {
   markDisplayChange();
 });
 document.addEventListener('keydown',event => {
-  if (event.key !== 'Escape' || $('hit-edit').open || $('cast-picker').open) return;
+  if (event.key !== 'Escape' || $('rewind').open || $('hit-edit').open || $('cast-picker').open) return;
   if (movingHit) { event.preventDefault(); cancelMove(); }
   else if (presentation) exitPresentation();
 });
@@ -393,8 +400,11 @@ function loadCalibration() {
     savedAspect = record.aspect;
     sessionCalibration = refreshCalibration(record);
   } else { corners = []; matrix = null; savedAspect = 0; }
+  refit();
 }
 function clearHits() {
+  if ($('rewind').open) { $('rewind').close(); finishRewind(); }
+  confirmPending('next');
   cancelMove();
   $('move-hint').hidden = true;
   if ($('hit-edit').open) $('hit-edit').close();
@@ -485,6 +495,15 @@ async function refreshPreview() {
   } finally { pollingPreview = false; }
 }
 if (native) window.fieldlineEvent = (name,data) => {
+  if (name === 'back' && $('rewind').open) return $('rewind').close();
+  if (name === 'key' && calibrating) {
+    if (data === 'missed') return missedThrow();
+    if (data === 'reject') {
+      const hit = hits.at(-1);
+      if (pending || (hit && !hit.off && Date.now()-hit.at < 10000)) rejectPending('volume',hit);
+    }
+    return;
+  }
   if (name === 'back' && $('cast-picker').open) return $('cast-picker').close();
   if (name === 'back' && $('hit-edit').open) return $('hit-edit').close();
   if (name === 'back' && movingHit) return cancelMove();
@@ -521,9 +540,11 @@ if (native) window.fieldlineEvent = (name,data) => {
   if (name === 'cast') {
     const previous = castState;
     castState = data.state;
+    castPicture = castState === 'connected' && !!data.picture;
     if (castState === 'connected') {
       castName = data.name || 'TV';
       castSent = null;
+      if (castPicture) setCastAspect(16/9);
       if (previous !== 'connected') announce('Casting to '+castName+'.');
       syncCast();
     } else if (castState === 'failed' || castState === 'off') {
@@ -642,6 +663,7 @@ $('save-cal').onclick = () => {
   if (!isLive() || !validQuad(corners)) return;
   matrix = homography(corners); savedAspect = aspect();
   sessionCalibration = refreshCalibration({corners:corners.map(p => ({...p})),matrix,aspect:savedAspect,fill,screenAspect:screenAspect()});
+  refit();
   clearHits();
   view = 'play';
   const boxAspect = fill === 'screen' ? sessionCalibration.screenAspect : fill === '4:3' ? 4/3 : 16/9;
@@ -697,7 +719,7 @@ new ResizeObserver(drawOverlay).observe(stage);
 $('debug').onchange = render;
 
 function currentProjectionState() {
-  return projectionState({mode:presentation,fill,settings,hits,totalScore,hitCount:hitCount-removed,totalDistance});
+  return projectionState({mode:presentation,fill,settings,hits,totalScore,hitCount:hitCount-removed,totalDistance,prompt:pending?.hit});
 }
 function renderProjection() {
   const state = currentProjectionState();
@@ -707,10 +729,17 @@ function renderProjection() {
 }
 function syncCast(state) {
   if (castState !== 'connected') return;
-  const message = JSON.stringify(state ?? currentProjectionState());
+  state = state ?? currentProjectionState();
+  const message = JSON.stringify(state);
   if (message === castSent) return;
   castSent = message;
-  native.castSend(message);
+  if (castPicture) {
+    if (!castCanvas) {
+      castCanvas = document.createElement('canvas'); castCanvas.width = 1920; castCanvas.height = 1080;
+    }
+    paintProjectionCanvas(castCanvas.getContext('2d'),state,castCanvas.width,castCanvas.height);
+    native.castImage(castCanvas.toDataURL('image/png').slice(22));
+  } else native.castSend(message);
 }
 function setCastAspect(next) {
   if (next === castAspect || (next && castAspect && Math.abs(next/castAspect - 1) < 0.005)) return;
@@ -727,6 +756,85 @@ function hitMeasurement(hit) {
 function correctionDiagnosis() {
   return diagnoseCorrections([...edits.values()].filter(edit => edit.kind === 'moved'),settings);
 }
+function updateCalibrationControls() {
+  $('calibrate').hidden = !native?.calibrationEvent || presentation !== 'projector';
+  $('calibrate').setAttribute('aria-pressed',String(calibrating));
+  const count = sessionCalibration?.corrections?.length ?? 0;
+  $('fit-reset').hidden = !calibrating || !count;
+  $('fit-reset').textContent = 'Reset fit · '+count;
+}
+function refit() {
+  fit = fitCorrections(sessionCalibration?.corrections ?? [],settings);
+  updateCalibrationControls();
+}
+function saveCorrections(pairs) {
+  sessionCalibration.corrections = pairs.slice(-12);
+  if (cameraId) write(calibrationKey(),sessionCalibration);
+  refit();
+}
+function otherCorrections(hit) {
+  return (sessionCalibration.corrections ?? []).filter(p => p.raw.x !== hit.raw.x || p.raw.y !== hit.raw.y);
+}
+function addCorrection(hit, actual) {
+  if (!hit.raw || !sessionCalibration) return;
+  const before = fit;
+  saveCorrections([...otherCorrections(hit),{raw:hit.raw,actual,at:Date.now()}]);
+  logCalibration('moved',{hit,actual,before,after:fit});
+  const message = 'Fit · '+fit.count+' · '+fit.rms.after.toFixed(1)+' in';
+  announce(message);
+  if (presentation === 'projector') {
+    $('move-hint').textContent = message; $('move-hint').hidden = false;
+    markDisplayChange();
+  }
+}
+function logCalibration(kind, {hit,...data} = {}, clip = null) {
+  if (!calibrating || !native?.calibrationEvent) return;
+  const event = {kind,at:Date.now(),version:native.version?.(),fit,...(hit && {
+    hitId:hit.id,throwId:hit.throwId,camera:hit.camera,raw:hit.raw,point:hit.point,
+    inches:{x:hit.x,y:hit.y,distance:hit.distance},score:hit.score,speed:hit.speed}),...data};
+  native.calibrationEvent(JSON.stringify(event),clip?.from ?? 0,clip?.to ?? 0,clip?.source ?? 'none');
+}
+function setCalibrating(on) {
+  if (!on) {
+    if ($('rewind').open) $('rewind').close();
+    finishRewind(); confirmPending('tap');
+  }
+  calibrating = on; native.calibrating(on);
+  updateCalibrationControls();
+  if (on) logCalibration('session',{settings,fill,presentation,nativeInfo,castAspect,sessionCalibration});
+  markDisplayChange();
+}
+function clearPrompt() {
+  clearTimeout(promptTimer); promptTimer = null; pending = null;
+}
+function confirmPending(action) {
+  if (!pending) return;
+  logCalibration('confirmed',{hit:pending.hit,action});
+  clearPrompt(); renderProjection();
+}
+function rejectPending(action, recent) {
+  const hit = pending?.hit ?? recent;
+  if (!hit) return;
+  clearPrompt();
+  applyHitEdit(hit,'false');
+  logCalibration('rejected',{hit,action});
+  native.speak('Removed');
+}
+function promptFor(hit) {
+  confirmPending('next');
+  pending = {hit,at:Date.now()};
+  renderProjection();
+  native.speak('Throw '+hit.id+'. '+hit.distance.toFixed(0)+' inches');
+  logCalibration('detected',{hit},{from:hit.camera.time-600,to:hit.camera.time+300,source:'live'});
+  promptTimer = setTimeout(() => confirmPending('timeout'),6000);
+}
+$('calibrate').onclick = event => { event.stopPropagation(); setCalibrating(!calibrating); };
+$('calib-prompt').onclick = event => event.stopPropagation();
+$('calib-ok').onclick = event => { event.stopPropagation(); confirmPending('tap'); };
+$('calib-reject').onclick = event => { event.stopPropagation(); rejectPending('tap'); };
+$('fit-reset').onclick = event => {
+  event.stopPropagation(); saveCorrections([]); logCalibration('fit-reset'); $('move-hint').hidden = true; markDisplayChange();
+};
 function openHitEditor(marker) {
   const hit = hits.find(h => h.id === Number(marker.dataset.id));
   if (!hit) return;
@@ -750,6 +858,7 @@ function openHitEditor(marker) {
 }
 function applyHitEdit(hit, kind, actual = null) {
   if (!hits.includes(hit)) return;
+  if (!kind && hit.moved && hit.raw && sessionCalibration) saveCorrections(otherCorrections(hit));
   const detected = hit.detected ?? hit.point;
   if (hit.off) removed--;
   else { totalScore -= hit.score; totalDistance -= hit.distance; }
@@ -786,7 +895,11 @@ function applyHitEdit(hit, kind, actual = null) {
 }
 $('hit-edit-close').onclick = () => $('hit-edit').close();
 $('hit-edit').onclose = markDisplayChange;
-$('hit-off').onclick = () => { applyHitEdit(editingHit,'false'); $('hit-edit').close(); };
+$('hit-off').onclick = () => {
+  if (pending?.hit === editingHit) rejectPending('tap');
+  else { applyHitEdit(editingHit,'false'); logCalibration('rejected',{hit:editingHit,action:'tap'}); }
+  $('hit-edit').close();
+};
 $('hit-undo').onclick = () => { applyHitEdit(editingHit,null); $('hit-edit').close(); };
 $('hit-move').onclick = () => {
   $('hit-edit').close();
@@ -805,8 +918,47 @@ function cancelMove() {
   markDisplayChange();
   announce();
 }
+const projectedMarkers = $('projected-markers');
+document.addEventListener('pointerdown',() => { suppressDragClick = false; },true);
+projectedMarkers.onpointerdown = event => {
+  const marker = event.target.closest('.marker[data-id]');
+  if (!marker || !event.isPrimary || event.button !== 0 || movingHit) return;
+  event.stopPropagation();
+  markerDrag = {id:event.pointerId,x:event.clientX,y:event.clientY,hit:hits.find(h => h.id === Number(marker.dataset.id)),active:false};
+};
+function markerPosition(event) {
+  const rect = projectedMarkers.getBoundingClientRect(), clamp = n => Math.max(0,Math.min(1,n));
+  return {x:clamp((event.clientX-rect.left)/rect.width),y:clamp((event.clientY-rect.top)/rect.height)};
+}
+document.addEventListener('pointermove',event => {
+  if (markerDrag?.id !== event.pointerId) return;
+  event.stopPropagation();
+  if (!markerDrag.active) {
+    if (Math.hypot(event.clientX-markerDrag.x,event.clientY-markerDrag.y) <= 12) return;
+    markerDrag.active = true; projectedMarkers.setPointerCapture(event.pointerId);
+  }
+  const marker = projectedMarkers.querySelector('[data-id="'+markerDrag.hit.id+'"]');
+  if (marker) {
+    const p = markerPosition(event);
+    marker.style.left = p.x*100+'%'; marker.style.top = p.y*100+'%';
+  }
+},true);
+function finishMarkerDrag(event) {
+  if (markerDrag?.id !== event.pointerId) return;
+  event.stopPropagation();
+  const {hit,active} = markerDrag; markerDrag = null;
+  if (!active) return;
+  suppressDragClick = true;
+  if (event.type === 'pointercancel' || !hits.includes(hit)) return renderProjection();
+  const actual = markerPosition(event);
+  applyHitEdit(hit,'moved',actual); addCorrection(hit,actual);
+}
+document.addEventListener('pointerup',finishMarkerDrag,true);
+document.addEventListener('pointercancel',finishMarkerDrag,true);
 // Capture the placement before a tap reaches a marker, the projector exit, or a Play control.
 document.addEventListener('click',event => {
+  if (suppressDragClick) { suppressDragClick = false; event.stopPropagation(); event.preventDefault(); return; }
+  if (event.target.closest('#calibrate,#fit-reset,#calib-prompt,#projector-missed')) return;
   if (!movingHit) return;
   event.stopPropagation();
   event.preventDefault();
@@ -815,13 +967,8 @@ document.addEventListener('click',event => {
   cancelMove();
   if (!hits.includes(hit) || !rect.width || !rect.height || event.clientX < rect.left || event.clientX > rect.right ||
       event.clientY < rect.top || event.clientY > rect.bottom) return;
-  applyHitEdit(hit,'moved',{x:(event.clientX-rect.left)/rect.width,y:(event.clientY-rect.top)/rect.height});
-  const verdict = correctionDiagnosis().verdict;
-  announce(verdict);
-  if (presentation === 'projector') {
-    $('move-hint').textContent = verdict;
-    $('move-hint').hidden = false;
-  }
+  const actual = {x:(event.clientX-rect.left)/rect.width,y:(event.clientY-rect.top)/rect.height};
+  applyHitEdit(hit,'moved',actual); addCorrection(hit,actual);
 },true);
 function renderHits() {
   const newest = hits.at(-1);
@@ -832,15 +979,19 @@ function renderHits() {
   $('hit-list').innerHTML = hits.length ? '<table><thead><tr><th>Hit</th><th>X (in)</th><th>Y (in)</th><th>Dist (in)</th></tr></thead><tbody>'+
     [...hits].reverse().map(h => (h.off ? '<tr class="off">' : '<tr>')+'<td>'+h.id+(h.moved ? ' *' : '')+'</td><td>'+signed(h.x)+'</td><td>'+signed(h.y)+'</td><td>'+h.distance.toFixed(1)+'</td></tr>').join('')+'</tbody></table>' : 'No hits yet';
 }
-function recordHit(cameraPoint) {
-  const point = project(matrix,cameraPoint);
+function recordHit(cameraPoint, options = {}) {
+  const raw = project(matrix,cameraPoint), point = applyCorrection(fit,raw,settings);
   if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return;
   if (presentation !== 'projector' && (point.x < 0 || point.x > 1 || point.y < 0 || point.y > 1)) return;
   const measurement = inches(point,settings), score = scoreDistance(measurement.distance,settings);
-  const record = freezeThrow('hit',cameraPoint.time,{...cameraPoint,wall:measurement},result.hitTrack,result.speed);
-  lastImpact = cameraPoint; hits.push({point,camera:{x:cameraPoint.x,y:cameraPoint.y},...measurement,score,speed:result.speed,id:++hitCount});
-  if (record) hits.at(-1).throwId = record.id;
-  if (native && record) {
+  const trigger = options.trigger ?? 'hit', missed = trigger === 'missed';
+  const speed = missed ? null : result.speed, track = missed ? [] : result.hitTrack;
+  const record = freezeThrow(trigger,cameraPoint.time,{...cameraPoint,wall:measurement},track,speed);
+  const hit = {point,raw:{x:raw.x,y:raw.y},camera:{x:cameraPoint.x,y:cameraPoint.y,time:cameraPoint.time},
+    ...measurement,score,speed,id:++hitCount,at:Date.now()};
+  lastImpact = cameraPoint; hits.push(hit);
+  if (record) hit.throwId = record.id;
+  if (native && record && !missed) {
     latestNativeThrow = {id:record.id};
     native.throwTrack(generation,record.id,record.anchor,result.firstSeen,JSON.stringify(result.hitTrack));
     updateLighting();
@@ -857,6 +1008,8 @@ function recordHit(cameraPoint) {
     $('map').classList.remove('map-flash'); void $('map').offsetWidth; $('map').classList.add('map-flash');
   }
   if (!movingHit) announce($('latest').textContent+' · '+$('latest-speed').textContent);
+  if (calibrating && !missed) promptFor(hit);
+  return hit;
 }
 
 async function wake() {
@@ -970,7 +1123,10 @@ document.addEventListener('visibilitychange',() => {
   if (!document.hidden && tracking()) { stopTracking(); startTracking(); render(); }
   else if (!document.hidden && presentation === 'projector') wake();
 });
-window.addEventListener('pagehide',() => { requestId++; busy = false; disconnect(); render(); });
+window.addEventListener('pagehide',() => {
+  if (calibrating) setCalibrating(false);
+  requestId++; busy = false; disconnect(); render();
+});
 
 function toggleFoamDiameter() {
   const input = $('setting-foamDiameter');
@@ -1020,6 +1176,7 @@ $('settings-form').onsubmit = event => {
   Object.assign(settings,next); write('settings',settings);
   native?.exposure(exposureRequest());
   if (isLive() && matrix && sessionCalibration) sessionCalibration = refreshCalibration(sessionCalibration);
+  refit();
   $('settings').close(); if (resume) startTracking();
   render(); announce('Settings saved.');
 };
@@ -1066,7 +1223,7 @@ function freezeThrow(trigger,anchor,pick = null,track = [],speed = null) {
   const camera = stream?.getVideoTracks()[0];
   if (native) native.pin(generation,anchor);
   const record = {id:++throwNumber,trigger,anchor,pick,speed,track:track.slice(),frames,
-    collecting:ring.at(-1).time < anchor+1000,label:trigger === 'missed' ? {kind:'missed'} : null,
+    collecting:ring.at(-1)?.time < anchor+1000,label:trigger === 'missed' ? {kind:'missed'} : null,
     calibration:{matrix:[...matrix],corners:corners.map(p => ({...p})),aspect:savedAspect,fill,intrinsics:sessionCalibration.intrinsics},
     settings:{...settings,color,sampleRGB,projector:presentation === 'projector'},
     camera:native ? {...nativeInfo,...nativeStats,measuredFps:nativeStats?.measured} : {label:camera.label,...camera.getSettings(),measuredFps}};
@@ -1091,7 +1248,55 @@ function archiveOlderThrows() {
       images:new Blob(images),offsets});
   }
 }
+function showRewindFrame(index) {
+  const frame = rewindFrames[index], image = $('rewind-image');
+  $('rewind-index').value = index;
+  $('rewind-prev').disabled = !frame || index === 0;
+  $('rewind-next').disabled = !frame || index === rewindFrames.length-1;
+  if (!frame) {
+    image.removeAttribute('src'); $('rewind-info').textContent = 'No frames since the last throw.'; return;
+  }
+  image.src = './rewind?id='+frame.id;
+  $('rewind-info').textContent = ((frame.time-rewindFrames.at(-1).time)/1000).toFixed(1)+' s';
+}
+function openRewind() {
+  if ($('rewind').open || !matrix) return;
+  finishRewind(); cancelMove();
+  confirmPending('next');
+  native.rewindHold(true);
+  try {
+    rewindFrames = JSON.parse(native.rewindFrames(hits.at(-1)?.camera.time ?? -Infinity));
+    rewindTapped = false;
+    const last = Math.max(0,rewindFrames.length-1);
+    $('rewind-index').max = last; $('rewind-index').disabled = !last;
+    showRewindFrame(last); $('rewind').showModal();
+    native.speak('Missed. Tap the ball on the phone.');
+  } catch {
+    rewindFrames = null; native.rewindHold(false); announce('Could not open rewind.');
+  }
+}
+$('rewind-index').oninput = event => showRewindFrame(Number(event.target.value));
+$('rewind-prev').onclick = () => showRewindFrame(Number($('rewind-index').value)-1);
+$('rewind-next').onclick = () => showRewindFrame(Number($('rewind-index').value)+1);
+$('rewind-image').onclick = event => {
+  const image = event.currentTarget, frame = rewindFrames[Number($('rewind-index').value)];
+  if (!frame || !image.complete || !image.naturalWidth || !matrix) return;
+  const rect = image.getBoundingClientRect();
+  const tapped = {x:(event.clientX-rect.left)/rect.width,y:(event.clientY-rect.top)/rect.height,time:frame.time};
+  const hit = recordHit(tapped,{trigger:'missed'});
+  logCalibration('missed',{hit,frame:{id:frame.id,time:frame.time},tapped},{from:frame.time-600,to:frame.time+300,source:'rewind'});
+  rewindTapped = true; $('rewind').close();
+};
+$('rewind-close').onclick = () => $('rewind').close();
+function finishRewind() {
+  if (!rewindFrames || $('rewind').open) return;
+  if (!rewindTapped) logCalibration('missed',{action:'cancel',tapped:null});
+  native.rewindHold(false); rewindFrames = null;
+  markDisplayChange();
+}
+$('rewind').onclose = finishRewind;
 function missedThrow() {
+  if (calibrating && native.rewindFrames) return openRewind();
   if (!tracking() || !ring.length || !matrix) return;
   freezeThrow('missed',lastCaptureTime ?? ring.at(-1).time);
   announce('Missed throw recorded. Open Review throws to mark the impact.');

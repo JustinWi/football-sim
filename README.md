@@ -21,7 +21,13 @@ In **Projector mode**, tap **Cast** and pick the TV. With **Full screen** select
 
 Builds with an empty receiver ID hide the Cast button. To enable it, register `https://justinwi.github.io/football-sim/cast/receiver.html` as a Custom Receiver in the Google Cast SDK console, then put its app ID in `fieldlineCastAppId` in `android/gradle.properties`.
 
-For a TV listed as “not set up”, publish the receiver or add the TV’s serial number as a test device in the Cast SDK console. **Mirror screen** opens Android’s screen casting as a fallback.
+**Picture only Cast** shows the target as a photo on TVs where Fieldline has not been set up, with about one second of lag. Full casting requires publishing the receiver or registering the TV’s serial number in the Cast SDK console. **Mirror screen** opens Android’s screen casting as a fallback.
+
+### Calibration mode (v2.0)
+
+In Android **Projector mode**, tap **Calibrate**. After each detection the screen shows “Throw N · X in” and the phone reads the distance aloud. Tap **OK** or wait six seconds to accept. Tap **Not a throw** or press volume-down to remove a phantom. For a missed throw, press volume-up or tap **Missed throw**, scrub back to impact, and tap the ball.
+
+Drag a marker to its actual impact to correct that throw and fit later throws. **Reset fit** clears the corrections, as does saving new corners. Events and frame clips save automatically in `Download/Fieldline/calib-*`. To copy them to a computer, run `adb pull /sdcard/Download/Fieldline`.
 
 ### Camera and debug readings
 

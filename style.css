@@ -203,3 +203,13 @@ body[data-presentation=projector] .stage video{position:fixed;left:0;top:0;width
 #camera-diagnostics{margin-top:18px;font-family:monospace}
 #camera-diagnostics summary{cursor:pointer}
 #camera-rows pre{white-space:pre-wrap;overflow-wrap:anywhere;border-top:1px solid var(--edge);padding-top:10px;line-height:1.5}
+
+#projected-markers .marker{touch-action:none}
+.calib-prompt{position:absolute;z-index:4;left:50%;bottom:53%;transform:translateX(-50%);width:max-content;max-width:100%;padding:4px 8px;text-align:center;color:white;background:#101010;border:2px solid white;border-radius:8px}
+.calib-prompt p{font:bold 9vmin/1.1 Arial,sans-serif}
+.calib-prompt button{min-height:72px;min-width:160px;margin:2px;color:white;background:#161616;border:2px solid white}
+.rewind-image img{display:block;width:100%;height:auto;cursor:crosshair}
+.rewind-controls{display:flex;align-items:center;gap:8px;margin:8px}
+.rewind-controls input{flex:1;min-width:0}
+.rewind-controls button,#rewind-close{min-width:64px;min-height:64px}
+#rewind-info{margin:6px 12px}
